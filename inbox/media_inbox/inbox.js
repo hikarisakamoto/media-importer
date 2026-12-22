@@ -91,7 +91,7 @@ function offerMatches(digest, version) {
       : "No exact filename match. Enter the IDs manually.") +
       (page.limited ? " Only the first 50 torrents were checked." : ""));
     for (const row of matches) {
-      button(box, `Use item ${row.item}, file ${row.file} · ${row.size.toLocaleString()} bytes`, () => {
+      button(box, `Use item ${row.item}, file ${row.file} · ${size(row.size)}`, () => {
         $("item").value = row.item;
         $("file").value = row.file;
         tell("IDs selected. Confirm below to queue.");
@@ -159,7 +159,17 @@ bind($("submit"), "submit", async () => {
   await openTab("queue");
   tell("Queued.");
 });
-const size = n => `${(n / 1048576).toFixed(1)} MiB`;
+// Every size on the page goes through here: bytes, KiB, MiB, GiB or TiB by magnitude, one decimal below
+// 100 of a unit and none above. An unknown size is a dash, never "NaN" or a made-up zero.
+function size(n) {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "–";
+  if (n < 1024) return n === 1 ? "1 byte" : `${Math.round(n)} bytes`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let unit = -1;
+  // 1023.5 KiB would print as "1024 KiB": move up a unit before rounding can reach 1024.
+  while (unit < units.length - 1 && n >= (unit < 0 ? 1024 : 1023.5)) { n /= 1024; unit++; }
+  return `${n.toFixed(n < 99.95 ? 1 : 0)} ${units[unit]}`;
+}
 async function changed(path, data = null) {
   await api(path, data);
   closeDetail();
@@ -230,8 +240,9 @@ function card(job) {
   if (job.expected_size) {
     const progress = node(box, "progress");
     progress.max = job.expected_size;
-    progress.value = job.state === "imported" ? job.expected_size : job.bytes_done || 0;
-    node(box, "p", `${size(progress.value)} of ${size(progress.max)}`);
+    const done = job.state === "imported" ? job.expected_size : job.bytes_done;
+    progress.value = done || 0;
+    node(box, "p", `${size(done)} of ${size(job.expected_size)}`);
   }
   if (job.review_reason || job.last_error_code) node(box, "p", job.review_reason || job.last_error_code);
   if (job.next_attempt_at) node(box, "p", `Next attempt: ${new Date(job.next_attempt_at*1000).toLocaleString()}`);

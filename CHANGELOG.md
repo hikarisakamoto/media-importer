@@ -65,3 +65,8 @@ There are no released images yet.
   client archive, the engine's corresponding source, the contracts and the database schema. See
   `docs/releasing.md`. No release has been made yet.
 - Weekly Dependabot updates for the workflows' GitHub Actions.
+
+### Fixed
+
+- The page shows sizes in bytes, KiB, MiB, GiB or TiB by magnitude ("40.0 GiB", not "40960.0 MiB"), and a
+  dash when a size is unknown.

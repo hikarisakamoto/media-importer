@@ -77,6 +77,12 @@ const lanternDigest = createHash("sha256").update("Lantern S03E04.mkv").digest("
 const singleDigest = createHash("sha256").update("Single S03E04.mkv").digest("hex");
 // Rows the bodiless match lookup returns, set per check: one exact name, or the same name twice.
 let matchFiles = [];
+// The queue the page lists. The first button a device sees is B's pause.
+const jobList = [{id:"A", state:"review", provider:"direct", review_reason:"title"},
+  {id:"C", state:"review", provider:"direct", review_reason:"no-video"},
+  {id:"B", state:"downloading", expected_size:1000, bytes_done:510, provider:"direct"},
+  {id:"D", state:"downloading", expected_size:40 * 2**30, bytes_done:1536, provider:"torbox"},
+  {id:"E", state:"imported", expected_size:734003200, bytes_done:0, provider:"direct"}];
 async function fixture({requestId, request}) {
   const url = new URL(request.url);
   assert.equal(url.origin, origin);
@@ -113,11 +119,9 @@ async function fixture({requestId, request}) {
           if (jobStatus === 409) data = {duplicate_of:"A"};
         }
         else if (!name) responseCode = 401;
-        else data = {jobs:[{id:"A", state:"review", provider:"direct", review_reason:"title"},
-          {id:"C", state:"review", provider:"direct", review_reason:"no-video"},
-          {id:"B", state:"downloading", expected_size:1000, bytes_done:510, provider:"direct"}]};
+        else data = {jobs:jobList};
         break;
-      case "/api/v1/jobs/A/inspect": data = {items:[{name:hostile, role:"video", size:500}]}; break;
+      case "/api/v1/jobs/A/inspect": data = {items:[{name:hostile, role:"video", size:5 * 2**30 + 2**29}]}; break;
       case "/api/v1/jobs/C/inspect": data = {items:[{name:"media.unknown", role:"unknown", size:500, confirm:"discard"}]}; break;
       case "/api/v1/jobs/B/pause": responseCode = 202; break;
       case "/api/v1/healthz": responseCode = 503; data = {ready:false, reasons:["egress"]}; break;
@@ -181,12 +185,25 @@ try {
   await js(`$("secret").value="CANARY-password"; $("login").requestSubmit()`);
   await until(`$("alert").textContent.includes("egress")`);
   assert.equal(await js(`document.querySelector("progress").value`), 510);
+  // Sizes: one function, unit by magnitude, a dash when the size is unknown.
+  for (const [bytes, text] of [[0, "0 bytes"], [1, "1 byte"], [1023, "1023 bytes"], [1024, "1.0 KiB"],
+      [1536, "1.5 KiB"], [1048575, "1.0 MiB"], [104857600, "100 MiB"], [734003200, "700 MiB"],
+      [40 * 2**30, "40.0 GiB"], [3 * 2**40, "3.0 TiB"], [null, "–"], [undefined, "–"], [NaN, "–"], [-1, "–"],
+      ["5", "–"]])
+    assert.equal(await js(`size(${bytes === undefined ? "undefined" : Number.isNaN(bytes) ? "NaN" : JSON.stringify(bytes)})`), text, String(bytes));
+  const cardText = id => js(`$("jobs").children[${jobList.findIndex(job => job.id === id)}].textContent`);
+  assert.ok((await cardText("B")).includes("510 bytes of 1000 bytes"));
+  assert.ok((await cardText("D")).includes("1.5 KiB of 40.0 GiB"));
+  assert.ok((await cardText("E")).includes("700 MiB of 700 MiB"));
+  assert.equal(await js(`/NaN|MiB of 0|undefined/.test($("jobs").textContent)`), false);
   await js(`document.querySelector("#jobs button").click()`);
   await until(`$("modal").open`);
   assert.equal(await js(`$("detail").textContent.includes(${JSON.stringify(hostile)}) && !document.querySelector("img")`), true);
+  assert.equal(await js(`$("detail").textContent.includes("5.5 GiB")`), true);
   await js(`$("close").click(); [...document.querySelectorAll("#jobs button")].filter(b => b.textContent === "Inspect")[1].click()`);
   await until(`$("modal").open && $("detail").textContent.includes(".mp4")`);
   assert.equal(await js(`!$("detail").querySelector("form") && $("detail").textContent.includes("Delete staged file")`), true);
+  assert.equal(await js(`$("detail").textContent.includes("500 bytes")`), true);
   await js(`$("close").click(); document.querySelector("[data-tab=add]").click()`);
   const {vectors} = JSON.parse(await readFile(new URL("../vectors/stream_vectors.json", import.meta.url)));
   const history = await send("Page.getNavigationHistory");
@@ -241,6 +258,7 @@ try {
   await until(`$("matches").querySelector("button") !== null`);
   await js(`$("matches").querySelector("button").click()`);
   await until(`$("matches").textContent.includes("Use item 1")`);
+  assert.equal(await js(`$("matches").textContent.includes("Use item 1, file 5 · 30 bytes")`), true);
   assert.equal(await js(`$("item").value+$("file").value`), "");
   const start = requests.length;
   await js(`$("kind").value="stream"; source(); $("paste").value=${JSON.stringify(wrapper)}; $("send").click()`);
@@ -366,7 +384,7 @@ try {
   await js(`$("close").click(); $("logout").click()`);
   await until(`!$("login").hidden`);
   await js(`$("access").value="token"; $("secret").value="CANARY-device"; $("login").requestSubmit()`);
-  await until(`$("jobs").children.length === 3`);
+  await until(`$("jobs").children.length === ${jobList.length}`);
   assert.equal(await js(`$("owner").hidden && !$("jobs").textContent.includes("Inspect")`), true);
   await hosted("phone");
   await js(`document.querySelector("[data-tab=add]").click(); $("kind").value="stream"; source();
@@ -379,7 +397,7 @@ try {
   assert.equal(await js(`($("watch")?.getClientRects().length ?? 0) + $("detail").children.length`), 0);
   assert.equal(await js(`$("modal").open`), false);
   await js(`document.querySelector("[data-tab=queue]").click()`);
-  await until(`!$("queue").hidden && $("jobs").children.length === 3`);
+  await until(`!$("queue").hidden && $("jobs").children.length === ${jobList.length}`);
   assert.equal(requests.filter(r => r.url.includes("/cleanup/")).length, ownerCleanup);
   await js(`document.querySelector("#jobs button").click()`);
   await until(`$("notice").textContent === "Request accepted."`);
