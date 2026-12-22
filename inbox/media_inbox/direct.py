@@ -118,8 +118,6 @@ class Direct:
         return source, reply
 
     def prepare(self, job):
-        if job["auth_profile"]:
-            raise Rejected("profile-unsupported")
         try:
             return self.inputs.recover(job["id"])
         except Resubmit:

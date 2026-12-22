@@ -312,12 +312,17 @@ class Resolve(Case):
                 self.rows.clear()
                 self.driver.poll()
 
-    def test_profiles_and_lost_links(self):
+    def test_a_stored_profile_name_is_ignored(self):
+        # The column stays in the schema; an older database may hold a name in it. No credential
+        # is ever added: the job is fetched like any other direct link.
         job = self.submit()
         with self.queue._write() as db:
             db.execute("UPDATE jobs SET auth_profile='site' WHERE id=?", (job,))
         self.direct.tick()
-        self.assertEqual(self.outcome(job), ("failed", "profile-unsupported"))
+        self.assertEqual(self.outcome(job), ("downloading", None))
+        self.assertNotIn("header", self.sent[-1][1])
+
+    def test_lost_links(self):
         stream = self.inputs.direct("https://files.example.org/once.mkv", submitter="fixture", volatile=True)
         self.direct.tick()
         self.assertEqual(self.outcome(stream), ("failed", "link-expired-resubmit"))   # nothing was stored

@@ -270,23 +270,19 @@ class Jobs:
     def _submit(self, name, data, *, canary=False):
         category = data.pop("category", "auto")
         title = data.pop("title", "")
-        profile = data.pop("auth_profile", "")
         if (not isinstance(category, str) or category not in CATEGORIES
                 or not isinstance(title, str) or len(title) > 200 or not title.isprintable()
-                or "://" in title or not isinstance(profile, str)):
+                or "://" in title):
             raise ValueError
         admission = Admission(self.settings.max_queue, self.settings.submissions_per_hour,
-                              category, title or None, profile or None, canary)
+                              category, title or None, canary)
         if set(data) == {"url"} and isinstance(data["url"], str):
             if ref := torbox_ref(data["url"]):
                 data = {"source": ref}
         if set(data) == {"url"} and isinstance(data["url"], str):
-            dest = parse(data["url"], self.inputs.policy)
-            if profile:
-                self.providers.headers_for(dest.host, profile)
-            vet(dest, self.resolve)
+            vet(parse(data["url"], self.inputs.policy), self.resolve)
             job_id = self.inputs.direct(data["url"], submitter=name, admission=admission)
-        elif set(data) == {"source"} and isinstance(data["source"], dict) and not profile:
+        elif set(data) == {"source"} and isinstance(data["source"], dict):
             source = data["source"]
             # Torrent items are the only provider source; "kind" may name them and nothing else.
             if (source.get("type") != "torbox" or source.get("kind", "torrent") != "torrent"

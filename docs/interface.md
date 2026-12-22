@@ -212,8 +212,8 @@ Any signed-in caller. Queues one source. The body is one of:
   source may carry `"kind":"torrent"`, and any other `kind` is refused with `422`.
 
 Optional fields: `category` (`movie`, `series`, `anime`, `documentary`, `video` or `auto`, the default) and
-`title` (up to 200 printable characters, no `://`). The field `auth_profile` is accepted by the parser but
-any non-empty value is refused with `422`: the service loads no credential profiles.
+`title` (up to 200 printable characters, no `://`). Any other field, `auth_profile` included, is refused
+with `422`.
 
 Reply `201 {"id":"<job id>","state":"queued"}`. Also `409 {"duplicate_of":…}`, `429` for the hourly
 limit per caller (`SUBMISSIONS_PER_HOUR`) or a full queue (`MAX_QUEUE`), `422` for anything not accepted.

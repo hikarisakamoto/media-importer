@@ -113,10 +113,10 @@ device token, these actions get HTTP 403 (exit 4).
 
 `ID` is a job ID (26 characters, as `media list` shows them). Every example assumes `url=https://media.example.test`.
 
-`media add [-c CATEGORY] [-t TITLE] [-a NAME] URL | torbox:ITEM[/FILE] | -` queues one download. `CATEGORY` is
-`movie`, `series`, `anime`, `documentary`, `video` or `auto` (the default). `-t` gives a title hint, `-a` the
-name of an auth profile on the inbox. With `-`, the URL is read from stdin or a hidden prompt, so a link with a
-key in it stays out of the shell history and the process list. A stream link is refused here: one on a
+`media add [-c CATEGORY] [-t TITLE] URL | torbox:ITEM[/FILE] | -` queues one download. `CATEGORY` is
+`movie`, `series`, `anime`, `documentary`, `video` or `auto` (the default). `-t` gives a title hint. With `-`,
+the URL is read from stdin or a hidden prompt, so a link with a key in it stays out of the shell history and
+the process list. A stream link is refused here: one on a
 Stremio or ElfHosted host (`stremio.com`, `strem.fun`, `elfhosted.com`), or with a path segment such as
 `playback`, `resolve`, `stream` or `play`. Use `--stream` or `mimport` for those.
 

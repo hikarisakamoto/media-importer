@@ -91,7 +91,6 @@ class Admission:
     per_hour: int
     category: str
     title: str | None
-    profile: str | None
     canary: bool = False
 
     def check(self, db, submitter, now):
@@ -289,8 +288,8 @@ class Queue:
             """, (job_id, now, now, submitter, digest, provider, handle, provider,
                   None if public_ref is None else json.dumps(public_ref, allow_nan=False)))
             if admission:
-                db.execute("UPDATE jobs SET category_hint=?, title_hint=?, auth_profile=? WHERE id=?",
-                           (admission.category, admission.title, admission.profile, job_id))
+                db.execute("UPDATE jobs SET category_hint=?, title_hint=? WHERE id=?",
+                           (admission.category, admission.title, job_id))
             db.execute("INSERT INTO events(job_id,at,to_state) VALUES(?,?,'queued')", (job_id, now))
             return job_id
 
@@ -363,7 +362,7 @@ class Queue:
             self._ready(job)
             if job["state"] != "resolving" or code not in {
                     "link-expired-resubmit", "object-missing", "source-unavailable",
-                    "invalid-response", "unsafe-source", "profile-unsupported",
+                    "invalid-response", "unsafe-source",
                     "provider-denied", "provider-key-exposed", "provider-unavailable"}:
                 raise Conflict("Invalid source failure")
             self._move(db, job, "failed", last_error_code=code)

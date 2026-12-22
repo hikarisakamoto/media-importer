@@ -37,6 +37,12 @@ There are no released images yet.
   submission. The provider transport fetches torrent items only, so every such job failed. A submission
   that asks for one is now refused with `422`. Web-download jobs already in a database stay listed and can
   be cancelled; a retry fails them again without asking the provider.
+- Credential profiles. The service never loaded any, so they could only be refused. The client's
+  `-a`/`--auth-profile` option is gone, and a submission that carries an `auth_profile` field, even an
+  empty one, is refused with `422` like any other unexpected field. The `auth_profiles` and `tmdb`
+  sections of the providers file are ignored whatever they hold, so an existing file keeps loading;
+  delete them when convenient. The database column `jobs.auth_profile` stays and is no longer written
+  or read by the worker.
 
 ### Added
 

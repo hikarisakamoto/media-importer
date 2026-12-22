@@ -47,7 +47,7 @@ does not stop the service.
 | Path or port | What the inbox does with it |
 |---|---|
 | `/state` | Its own state: the database `inbox.sqlite`, the lock `.worker.lock`, the copies in `backup/` and the marker files in `markers/`. The folder must exist and be writable; the inbox creates `backup/` and `markers/`. |
-| `/run/secrets` | Four non-empty files: `aria2_rpc_secret`, `inbox_secret_key` and `inbox_link_key` (each 64 hexadecimal characters) and `providers` (TOML; group write and any access for others are refused). |
+| `/run/secrets` | Four non-empty files: `aria2_rpc_secret`, `inbox_secret_key` and `inbox_link_key` (each 64 hexadecimal characters) and `providers` (TOML; group write and any access for others are refused). `providers` may hold one table, `[torbox]` with `api_key`, needed when the provider is enabled. The sections `tmdb` and `auth_profiles` are accepted and ignored, whatever they hold; any other section is refused. |
 | `/data/downloads` | Staging. It must hold the folders `incoming`, `review` and `quarantine`, all on one filesystem. The engine writes each job to `/downloads/<job id>` in its own container, so mount this `incoming` folder there. |
 | `/data/library` | The library. It must hold the marker `.media-library` on the same mount; the inbox creates `temporary/` and the folders below it. |
 | `/run/media-egress` | Read-only proof files, `inbox` and `aria2`, written by an egress filter on the host. Without a fresh proof the inbox makes no outbound request. |
@@ -79,4 +79,6 @@ container runs as:
   builds accepted it there and refused it only at `--serve`. Use `query` or `disabled`.
 - `JELLYFIN_NOTIFY` is no longer read. The inbox never notified Jellyfin, and earlier builds refused
   `true`; a leftover `JELLYFIN_NOTIFY=false` is ignored and can be deleted.
+- The `auth_profiles` and `tmdb` sections of `providers` are no longer read. A file that still has them
+  loads as before, and they can be deleted. Submissions no longer take an `auth_profile` field.
 - Backup file names (`inbox-<date>.sqlite`), marker file names and the marker lines are unchanged.

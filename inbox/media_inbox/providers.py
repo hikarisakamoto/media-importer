@@ -15,7 +15,6 @@ raised with no chained exception (TOMLDecodeError keeps the whole document in `.
 """
 
 import os
-import re
 import stat
 import tomllib
 from dataclasses import dataclass
@@ -23,11 +22,9 @@ from pathlib import Path
 
 PROVIDERS = Path("/run/secrets/providers")
 MAX_BYTES = 64 * 1024
-KNOWN = frozenset({"torbox", "tmdb", "auth_profiles"})  # tmdb is no longer used; accepted and ignored
-TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
-HOST = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
-FORBIDDEN_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection", "upgrade",
-                               "te", "trailer", "keep-alive", "proxy-connection", "cookie2"})
+# Sections the inbox no longer reads. A file that still has them keeps loading; their contents
+# are neither checked nor kept.
+RETIRED = frozenset({"tmdb", "auth_profiles"})
 
 
 class ProviderError(ValueError):
@@ -73,32 +70,13 @@ class TorBox:
 
 
 @dataclass(frozen=True, slots=True)
-class AuthProfile:
-    name: str
-    host: str
-    header: str
-    value: Secret
-
-
-@dataclass(frozen=True, slots=True)
 class Providers:
     torbox: TorBox | None
-    profiles: tuple[AuthProfile, ...]
 
     def require_torbox(self) -> TorBox:
         if self.torbox is None:
             raise ProviderError("torbox.api_key")
         return self.torbox
-
-    def headers_for(self, host: str, profile: str) -> dict[str, str]:
-        """The named profile's header, only if `host` is exactly the profile's host."""
-        host = host.lower().removesuffix(".")
-        for item in self.profiles:
-            if item.name == profile:
-                if item.host != host:
-                    raise ProviderError("auth_profiles.host")
-                return {item.header: item.value.reveal()}
-        raise ProviderError("auth_profiles.name")
 
 
 def _secret(value, key: str) -> Secret:
@@ -109,27 +87,6 @@ def _secret(value, key: str) -> Secret:
     return Secret(value)
 
 
-def _profile(index: int, item) -> AuthProfile:
-    key = f"auth_profiles[{index}]"
-    if not isinstance(item, dict) or set(item) != {"name", "host", "header"}:
-        raise ProviderError(key)
-    name, host, line = item["name"], item["host"], item["header"]
-    if not isinstance(name, str) or not TOKEN.fullmatch(name):
-        raise ProviderError(f"{key}.name")
-    if not isinstance(host, str) or not HOST.fullmatch(host):
-        raise ProviderError(f"{key}.host")
-    if not isinstance(line, str) or ":" not in line:
-        raise ProviderError(f"{key}.header")
-    header, _, value = line.partition(":")
-    value = value.strip(" \t")
-    if not TOKEN.fullmatch(header) or header.lower() in FORBIDDEN_HEADERS:
-        raise ProviderError(f"{key}.header")
-    if (not value or not value.isascii() or any(c in "\r\n\0" or (ord(c) < 32 and c != "\t") or ord(c) == 127
-                                                for c in value) or "<" in value):
-        raise ProviderError(f"{key}.header")
-    return AuthProfile(name, host, header, Secret(value))
-
-
 def parse(text: str) -> Providers:
     try:
         data = tomllib.loads(text)
@@ -137,7 +94,7 @@ def parse(text: str) -> Providers:
         data = None
     if data is None:  # raised outside the handler: no chained error holding the document
         raise ProviderError("providers:syntax")
-    if not set(data) <= KNOWN:
+    if not set(data) <= {"torbox"} | RETIRED:
         raise ProviderError("providers:unknown-section")
 
     torbox = None
@@ -146,14 +103,7 @@ def parse(text: str) -> Providers:
         if not isinstance(section, dict) or set(section) != {"api_key"}:
             raise ProviderError("torbox")
         torbox = TorBox(_secret(section["api_key"], "torbox.api_key"))
-
-    items = data.get("auth_profiles", [])
-    if not isinstance(items, list):
-        raise ProviderError("auth_profiles")
-    profiles = tuple(_profile(i, item) for i, item in enumerate(items))
-    if len({p.name for p in profiles}) != len(profiles):
-        raise ProviderError("auth_profiles.name")
-    return Providers(torbox, profiles)
+    return Providers(torbox)
 
 
 def load(path: Path = PROVIDERS) -> Providers:
