@@ -25,6 +25,16 @@ There are no released images yet.
   arguments. That build runs the unit tests in the `test` stage, which alone sets
   `MEDIA_INBOX_IMAGE_TESTS=1`. The image carries OCI labels; `version`, `revision`, `source` and
   `licenses` come from build arguments.
+- The inbox sends a download only to an engine that lists `expected-size` in `aria2.getGlobalOption`: a stock
+  aria2 accepts the reservation options over RPC without a word and ignores them. With the wrong engine image
+  nothing is fetched, every job stays pending, the health check `aria2` fails (`/healthz` answers `503`, the
+  marker `inbox-aria2` appears) and the log says `media-inbox: dispatch held (engine-unguarded)` once an hour.
+  The engine image's `aria2-health` asks the same and fails on such an engine.
+- Each download is added to the engine paused and started only once `aria2.getOption` shows the size and
+  ETag that were sent. A download without them is removed unstarted and counts as a failed attempt
+  (`media-inbox: dispatch failed (download-unguarded)`).
+- The RPC client tells an error answer from aria2 (`RpcRefused`) from no answer, keeping neither its code
+  nor its message. It accepts aria2's error replies with status 400, 404 and 500.
 
 ### Removed
 
@@ -65,3 +75,20 @@ There are no released images yet.
   client archive, the engine's corresponding source, the contracts and the database schema. See
   `docs/releasing.md`. No release has been made yet.
 - Weekly Dependabot updates for the workflows' GitHub Actions.
+- Tests tying `rpc.BOUND` to the engine's `max-download-result`, and the four relay streams to the engine's
+  `max-connection-per-server` and `split` (`inbox/tests/test_engine_contract.py`).
+- A pair test on real images (`tests/integration/pair_test.sh`, its own CI job): the inbox's client, driver
+  and health check against the engine image and a stock aria2, with a local source, on a Docker network
+  with no route out.
+- Each aria2 source file the engine's patch changes now carries a one-line notice saying so, with the year.
+
+### Fixed
+
+- An `addUri` the engine answers with an error counts as a failed attempt; the job ends `failed` with
+  `retry-exhausted` after the usual eight attempts (`media-inbox: dispatch failed (engine-refused)`) instead
+  of being tried again every pass without counting.
+- A control (pause, resume, keep, cancel, retry) that was stored is no longer answered with an error when the
+  engine poll that follows it fails; the next poll applies it.
+- A transfer in the engine that no job owns now always holds new downloads, fails the health check `aria2`
+  and is logged when the count changes (`media-inbox: unowned transfers=<n> (engine-orphans)`). Before, it
+  stopped dispatch only when the processing pass happened to run the poll itself, and showed nowhere.
