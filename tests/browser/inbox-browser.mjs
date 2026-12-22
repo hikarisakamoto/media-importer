@@ -38,7 +38,7 @@ const browser = spawn(binary, ["--headless", "--no-first-run", "--disable-backgr
   {stdio:["ignore","ignore","ignore","pipe","pipe"]});
 let serial = 0, pending = "", sessionId;
 const calls = new Map(), requests = [], errors = [];
-let jobStatus = 201;
+let jobStatus = 201, jobReply = {}, setupStatus = 201;
 function send(method, params = {}) {
   const id = ++serial;
   return new Promise((resolve, reject) => {
@@ -77,6 +77,12 @@ const lanternDigest = createHash("sha256").update("Lantern S03E04.mkv").digest("
 const singleDigest = createHash("sha256").update("Single S03E04.mkv").digest("hex");
 // Rows the bodiless match lookup returns, set per check: one exact name, or the same name twice.
 let matchFiles = [];
+// The queue the page lists. The first button a device sees is B's pause.
+const jobList = [{id:"A", state:"review", provider:"direct", review_reason:"title"},
+  {id:"C", state:"review", provider:"direct", review_reason:"no-video"},
+  {id:"B", state:"downloading", expected_size:1000, bytes_done:510, provider:"direct"},
+  {id:"D", state:"downloading", expected_size:40 * 2**30, bytes_done:1536, provider:"torbox"},
+  {id:"E", state:"imported", expected_size:734003200, bytes_done:0, provider:"direct"}];
 async function fixture({requestId, request}) {
   const url = new URL(request.url);
   assert.equal(url.origin, origin);
@@ -104,23 +110,26 @@ async function fixture({requestId, request}) {
         if (!name || request.method !== "POST" || request.hasPostData) errors.push("unsafe match lookup");
         data = {limited:true, files:matchFiles};
         break;
-      case "/api/v1/setup": responseCode = 201; break;
+      case "/api/v1/setup":
+        responseCode = setupStatus;
+        if (setupStatus !== 201) data = {error:"account-request-denied"};
+        break;
       case "/api/v1/login": name = JSON.parse(request.postData).token ? "phone" : "owner"; break;
       case "/api/v1/logout": name = undefined; responseCode = 204; break;
       case "/api/v1/jobs":
         if (request.method === "POST") {
           responseCode = jobStatus;
           if (jobStatus === 409) data = {duplicate_of:"A"};
+          else if (jobStatus !== 201) data = jobReply;
         }
         else if (!name) responseCode = 401;
-        else data = {jobs:[{id:"A", state:"review", provider:"direct", review_reason:"title"},
-          {id:"C", state:"review", provider:"direct", review_reason:"no-video"},
-          {id:"B", state:"downloading", expected_size:1000, bytes_done:510, provider:"direct"}]};
+        else data = {jobs:jobList};
         break;
-      case "/api/v1/jobs/A/inspect": data = {items:[{name:hostile, role:"video", size:500}]}; break;
+      case "/api/v1/jobs/A/inspect": data = {items:[{name:hostile, role:"video", size:5 * 2**30 + 2**29}]}; break;
       case "/api/v1/jobs/C/inspect": data = {items:[{name:"media.unknown", role:"unknown", size:500, confirm:"discard"}]}; break;
       case "/api/v1/jobs/B/pause": responseCode = 202; break;
-      case "/api/v1/healthz": responseCode = 503; data = {ready:false, reasons:["egress"]}; break;
+      case `/api/v1/jobs/${path.split("/")[4]}/cancel`: responseCode = 202; break;
+      case "/api/v1/healthz": responseCode = 503; data = {ready:false, reasons:["egress", "unknown-check"]}; break;
       case "/api/v1/status": data = {imports:{paused:false}, limits}; break;
       case "/api/v1/settings/limits": limits = JSON.parse(request.postData); break;
       case "/api/v1/devices": data = request.method === "GET" ? {devices:[]} : {token:"CANARY-issued"}; break;
@@ -167,6 +176,68 @@ async function until(condition) {
     await new Promise(resolve => setTimeout(resolve, 30));
   }
 }
+// Phone-width checks of what is on screen: nothing reaches past the screen's edges, every control has a
+// name and is reached by Tab in document order, and text has a contrast of at least 4.5:1 with what is
+// behind it (the WCAG AA level for normal text). Returns the problems found.
+async function audit(view) {
+  const issues = await js(`(() => {
+    // The emulated screen is 360 px; a mobile layout viewport widens to fit content that is too wide.
+    const issues = [], width = 360, scope = $("modal").open ? $("modal") : document.body;
+    const shown = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+    const say = (what, e) => issues.push(what + ": " + e.tagName.toLowerCase() + (e.id ? "#" + e.id : "") +
+      " " + JSON.stringify(e.textContent.trim().slice(0, 40)));
+    if (document.documentElement.scrollWidth > width) issues.push("the page scrolls sideways");
+    const rgb = text => (text.match(/[\\d.]+/g) || []).map(Number);
+    const luminance = ([r, g, b]) => [r, g, b].map(v => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
+      .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const behind = e => {
+      for (let at = e; at; at = at.parentElement) {
+        const [r, g, b, a = 1] = rgb(getComputedStyle(at).backgroundColor);
+        if (a > 0) return [r, g, b];
+      }
+      return [255, 255, 255];
+    };
+    for (const e of [scope, ...scope.querySelectorAll("*")]) {
+      if (!shown(e) || e.closest("[inert]")) continue;
+      const box = e.getBoundingClientRect();
+      if (box.right > width + 0.5 || box.left < -0.5) say("past the screen's edge", e);
+      const own = [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+      if (own && !e.disabled && !e.closest(":disabled")) {
+        const [fore, back] = [luminance(rgb(getComputedStyle(e).color)), luminance(behind(e))];
+        const ratio = (Math.max(fore, back) + 0.05) / (Math.min(fore, back) + 0.05);
+        if (ratio < 4.5) say("contrast " + ratio.toFixed(2), e);
+      }
+    }
+    return issues;
+  })()`);
+  // Names as the accessibility tree has them, for every control on screen.
+  const {nodes} = await send("Accessibility.getFullAXTree");
+  for (const item of nodes) {
+    const role = item.role?.value;
+    if (!item.ignored && ["textbox", "combobox", "spinbutton", "progressbar", "button", "checkbox", "slider"].includes(role)
+        && !item.name?.value?.trim())
+      issues.push(`no name: ${role}`);
+  }
+  // Tab through the screen: every enabled control on it is reached, in document order.
+  const controls = await js(`(() => { window.__marks = []; const scope = $("modal").open ? $("modal") : document.body;
+    return [...scope.querySelectorAll("button,input,select,textarea,a[href],[tabindex]:not([tabindex='-1'])")]
+      .filter(e => e.getClientRects().length && !e.disabled)
+      .map((e, n) => { e.dataset.audit = n; return n; }); })()`);
+  await js(`document.activeElement?.blur(); ($("modal").open ? $("modal") : document.body).focus?.()`);
+  const reached = [];
+  for (let n = 0; n < controls.length + 2; n++) {
+    for (const type of ["rawKeyDown", "keyUp"])
+      await send("Input.dispatchKeyEvent", {type, key:"Tab", code:"Tab", windowsVirtualKeyCode:9});
+    const at = await js(`document.activeElement?.dataset.audit ?? null`);
+    if (at !== null && !reached.includes(Number(at))) reached.push(Number(at));
+  }
+  // Tab may start anywhere on the screen; from there it must go round the controls in order.
+  const first = reached.indexOf(0);
+  const round = [...reached.slice(first), ...reached.slice(0, first)];
+  if (first < 0 || round.join() !== controls.join()) issues.push(`tab order ${reached} of ${controls}`);
+  await js(`document.querySelectorAll("[data-audit]").forEach(e => delete e.dataset.audit); document.activeElement?.blur()`);
+  return issues.map(issue => `${view}: ${issue}`);
+}
 const timer = setTimeout(() => browser.kill(), 25000);
 try {
   const {targetId} = await send("Target.createTarget", {url:"about:blank"});
@@ -176,17 +247,108 @@ try {
   await send("Fetch.enable");
   await send("Page.navigate", {url:origin+"/"});
   await until(`document.querySelector("#login")?.hidden === false`);
+  assert.deepEqual(await audit("login"), []);
+  // The audit itself finds a planted problem of each kind.
+  await js(`const planted = document.createElement("p"); planted.id = "planted"; planted.textContent = "x".repeat(80);
+    planted.className = "danger"; $("login").append(planted); planted.style.color = "#333"; planted.style.width = "500px";
+    $("login").append(document.createElement("progress"));
+    const early = document.createElement("button"); early.textContent = "early"; early.tabIndex = 1;
+    const hidden = document.createElement("button"); hidden.textContent = "unreachable"; hidden.tabIndex = -1;
+    $("secret").closest("label").before(early, hidden)`);
+  const planted = (await audit("planted")).map(issue => issue.replace(/ ".*/, "").replace(/(tab order).*/, "$1"));
+  assert.deepEqual(planted, ["planted: the page scrolls sideways", "planted: past the screen's edge: p#planted",
+    "planted: contrast 1.25: p#planted", "planted: no name: progressbar", "planted: tab order"]);
+  await js(`$("planted").remove(); $("login").querySelector("progress").remove();
+    [...$("login").querySelectorAll("button")].filter(b => ["early", "unreachable"].includes(b.textContent)).forEach(b => b.remove())`);
   await js(`$("access").value="setup"; $("secret").value="CANARY-password"; $("login").requestSubmit()`);
   await until(`$("notice").textContent.startsWith("Owner created")`);
+  // Setup can only fail once an owner exists: the choice goes for the rest of the visit.
+  const setupOffered = `[...$("access").options].some(o => o.value === "setup")`;
+  assert.deepEqual(await js(`[${setupOffered}, $("access").value]`), [false, "password"]);
   await js(`$("secret").value="CANARY-password"; $("login").requestSubmit()`);
   await until(`$("alert").textContent.includes("egress")`);
+  assert.equal(await js(`$("alert").textContent`),
+    "Needs attention: network filter (egress), unknown-check. Downloads may wait until the owner fixes it.");
   assert.equal(await js(`document.querySelector("progress").value`), 510);
+  assert.deepEqual(await audit("queue with progress"), []);
+  // Sizes: one function, unit by magnitude, a dash when the size is unknown.
+  for (const [bytes, text] of [[0, "0 bytes"], [1, "1 byte"], [1023, "1023 bytes"], [1024, "1.0 KiB"],
+      [1536, "1.5 KiB"], [1048575, "1.0 MiB"], [104857600, "100 MiB"], [734003200, "700 MiB"],
+      [40 * 2**30, "40.0 GiB"], [3 * 2**40, "3.0 TiB"], [null, "–"], [undefined, "–"], [NaN, "–"], [-1, "–"],
+      ["5", "–"]])
+    assert.equal(await js(`size(${bytes === undefined ? "undefined" : Number.isNaN(bytes) ? "NaN" : JSON.stringify(bytes)})`), text, String(bytes));
+  const cardText = id => js(`$("jobs").children[${jobList.findIndex(job => job.id === id)}].textContent`);
+  assert.ok((await cardText("B")).includes("510 bytes of 1000 bytes"));
+  assert.ok((await cardText("D")).includes("1.5 KiB of 40.0 GiB"));
+  assert.ok((await cardText("E")).includes("700 MiB of 700 MiB"));
+  assert.equal(await js(`/NaN|MiB of 0|undefined/.test($("jobs").textContent)`), false);
+  // Every state the page knows, plus codes it does not know: labels in plain words, codes kept as small text.
+  const states = await js(`Object.keys(STATES)`);
+  const queue = jobList.splice(0);
+  jobList.push(...states.map((state, n) => ({id:`S${n}`, state, provider:"direct"})),
+    {id:"F1", state:"failed", provider:"direct", last_error_code:"retry-exhausted"},
+    {id:"R1", state:"review", provider:"direct", review_reason:"sample"},
+    {id:"U1", state:"teleporting", provider:"direct", last_error_code:"cosmic-ray"},
+    {id:"U2", state:"failed", provider:"direct", last_error_code:"constructor"});
+  await js(`$("refresh").click()`);
+  await until(`$("jobs").children.length === ${jobList.length}`);
+  const cards = await js(`[...$("jobs").children].map(a => ({head:a.querySelector("h3").textContent,
+    small:a.querySelector("small").textContent, text:a.textContent,
+    reason:[...a.querySelectorAll("p[title]")].map(p => [p.title, p.textContent])}))`);
+  const labels = await js(`STATES`);
+  jobList.forEach((job, n) => {
+    const shown = cards[n], code = job.review_reason || job.last_error_code;
+    assert.equal(shown.head, `auto · direct · ${labels[job.state]?.[0] ?? job.state}`, job.id);
+    assert.equal(shown.small, [job.id, job.state, code].filter(Boolean).join(" · "), job.id);
+    const setAside = ["review", "quarantine"].includes(job.state) && !job.review_reason;
+    if (labels[job.state]?.[1] && !setAside) assert.ok(shown.text.includes(labels[job.state][1]), job.id);
+    assert.deepEqual(shown.reason, code ? [[code, {"retry-exhausted":"Eight attempts failed. Retry later, or check the link.",
+      sample:"This looks like a short sample, not the full video.", "cosmic-ray":"cosmic-ray",
+      constructor:"constructor"}[code]]] : [], job.id);
+  });
+  assert.ok(states.every(state => labels[state][0] !== state && /^[A-Z]/.test(labels[state][0])));
+  // The controls each card offers are the ones the server accepts in that state (see inbox/tests/test_page.py).
+  const cancellable = ["queued", "resolving", "pending-selection", "pending-provider", "waiting-space", "downloading",
+    "paused", "link-expired", "failed"];
+  const held = job => ["review", "quarantine"].includes(job.state);
+  const offers = await js(`[...$("jobs").children].map(a => [...a.querySelectorAll("button")].map(b => b.textContent))`);
+  jobList.forEach((job, n) => assert.deepEqual(offers[n], [
+    ...({downloading:["Pause"], paused:["Resume"], failed:["Retry"]}[job.state] ?? []),
+    ...(cancellable.includes(job.state) || (held(job) && !job.review_reason) ? ["Cancel"] : []),
+    ...(held(job) && job.review_reason ? ["Inspect"] : []),
+    ...(job.state === "pending-selection" ? ["Choose file"] : [])], `${job.id} ${job.state}`));
+  for (const state of ["resolving", "link-expired", "review"]) {
+    const n = jobList.findIndex(job => job.state === state && !job.review_reason);
+    const before = requests.length;
+    await js(`window.confirm = () => true; $("notice").textContent = "";
+      [...$("jobs").children[${n}].querySelectorAll("button")].find(b => b.textContent === "Cancel").click()`);
+    await until(`$("notice").textContent === "Request accepted."`);
+    const sent = requests.slice(before).find(r => r.url.endsWith("/cancel"));
+    assert.equal(sent?.url, `${origin}/api/v1/jobs/${jobList[n].id}/cancel`, state);
+    assert.equal(sent.method, "POST");
+    assert.ok(!sent.hasPostData, state);
+  }
+  assert.ok((await cardText("S" + states.indexOf("review"))).includes("set aside before its files could be checked"));
+  assert.deepEqual(await js(`[...$("filter").options].map(o => [o.value, o.textContent])`),
+    [["", "Latest 100"], ...["review","quarantine","pending-selection","failed","downloading","imported"]
+      .map(state => [state, labels[state][0]])]);
+  assert.deepEqual(await audit("queue"), []);
+  jobList.splice(0, Infinity, ...queue);
+  await js(`$("refresh").click()`);
+  await until(`$("jobs").children.length === ${jobList.length}`);
   await js(`document.querySelector("#jobs button").click()`);
   await until(`$("modal").open`);
   assert.equal(await js(`$("detail").textContent.includes(${JSON.stringify(hostile)}) && !document.querySelector("img")`), true);
+  assert.deepEqual(await audit("inspect with title form"), []);
+  assert.equal(await js(`$("detail").textContent.includes("5.5 GiB")`), true);
+  assert.deepEqual(await js(`[$("detail").querySelector("h2").textContent, $("detail").querySelector("p[title]").title]`),
+    ["Needs a check", "title"]);
+  assert.ok((await js(`$("detail").textContent`)).includes("The title could not be read from the file name."));
   await js(`$("close").click(); [...document.querySelectorAll("#jobs button")].filter(b => b.textContent === "Inspect")[1].click()`);
   await until(`$("modal").open && $("detail").textContent.includes(".mp4")`);
+  assert.deepEqual(await audit("inspect"), []);
   assert.equal(await js(`!$("detail").querySelector("form") && $("detail").textContent.includes("Delete staged file")`), true);
+  assert.equal(await js(`$("detail").textContent.includes("500 bytes")`), true);
   await js(`$("close").click(); document.querySelector("[data-tab=add]").click()`);
   const {vectors} = JSON.parse(await readFile(new URL("../vectors/stream_vectors.json", import.meta.url)));
   const history = await send("Page.getNavigationHistory");
@@ -215,10 +377,18 @@ try {
   assert.deepEqual((await send("Page.getNavigationHistory")).entries.map(e => e.url), history.entries.map(e => e.url));
   await js(`$("item").value="42"; $("send").click()`);
   await until(`$("notice").textContent.includes("numeric")`);
-  for (const [status, message] of [[409,"Already queued"],[422,"Unsupported input"],[201,"Queued."]]) {
+  // A refusal the server names gets its sentence and keeps its code; an unknown code falls back to the status.
+  for (const [status, message, reply = {}] of [[409,"Already queued"],[422,"Unsupported input"],
+      [429, "The queue is full. Wait for some downloads to finish. (queue-full)", {error:"queue-full"}],
+      [422, "This is a Stremio addon link, not a file. Use Copy video download link in Stremio. (addon)",
+        {error:"unsupported", reason:"addon"}],
+      [422, "Unsupported input. Check the source or title. (mystery-code)", {error:"unsupported", reason:"mystery-code"}],
+      [403, "This action is restricted. (constructor)", {error:"constructor"}],
+      [201,"Queued."]]) {
     jobStatus = status;
-    await js(`$("file").value="7"; $("send").click()`);
-    await until(`$("notice").textContent.includes(${JSON.stringify(message)})`);
+    jobReply = reply;
+    await js(`$("notice").textContent=""; $("file").value="7"; $("send").click()`);
+    await until(`$("notice").textContent.${reply.error ? "endsWith" : "includes"}(${JSON.stringify(message)})`);
     const post = requests.findLast(r => r.method==="POST" && r.url.endsWith("/jobs"));
     assert.deepEqual(JSON.parse(post.postData), {category:"auto",source:{type:"torbox",kind:"torrent",item:42,file:7}});
   }
@@ -241,6 +411,7 @@ try {
   await until(`$("matches").querySelector("button") !== null`);
   await js(`$("matches").querySelector("button").click()`);
   await until(`$("matches").textContent.includes("Use item 1")`);
+  assert.equal(await js(`$("matches").textContent.includes("Use item 1, file 5 · 30 bytes")`), true);
   assert.equal(await js(`$("item").value+$("file").value`), "");
   const start = requests.length;
   await js(`$("kind").value="stream"; source(); $("paste").value=${JSON.stringify(wrapper)}; $("send").click()`);
@@ -303,14 +474,17 @@ try {
     }
   };
   await hosted("owner");
+  assert.deepEqual(await audit("add"), []);
   await js(`document.querySelector("[data-tab=settings]").click()`);
   await until(`$("concurrent").value === "2"`);
+  assert.deepEqual(await audit("settings"), []);
   await js(`$("speed").value="40"; $("limits").requestSubmit()`);
   await until(`$("notice").textContent === "Limits saved."`);
   assert.equal(limits.max_download_mbps, 40);
   await js(`$("name").value="phone"; $("issue").requestSubmit()`);
   await until(`$("modal").open`);
   assert.equal(await js(`document.querySelector("code").textContent`), "CANARY-issued");
+  assert.deepEqual(await audit("token"), []);
   await js(`$("close").click()`);
   // Watch Later cleanup: list, cancel, then remove one file by explicit confirmation.
   const cleanup = part => requests.filter(r => r.url === `${origin}/api/v1/cleanup/${part}`);
@@ -345,8 +519,13 @@ try {
   assert.equal(await js(`$("owner").contains($("watch")) && $("watch").getClientRects().length > 0`), true);
   assert.equal(cleanup("items").length, 0);
   await listed();
+  assert.deepEqual(await audit("watch later"), []);
+  assert.deepEqual(await js(`${articles}.map(a => a.querySelector("small")?.textContent ?? "")`),
+    ["Can’t be removed: the inbox can’t tell whether someone is watching it.", "Someone is watching it now.",
+     "Can’t be removed: the inbox can’t tell whether someone is watching it.", "", ""]);
   const [idle, lured] = watch.slice(3);
   await select(idle);
+  assert.deepEqual(await audit("remove"), []);
   await js(`$("close").click()`);
   await until(`!$("modal").open && !$("detail").children.length`);
   await new Promise(resolve => setTimeout(resolve, 200));
@@ -362,11 +541,24 @@ try {
   await listed();
   assert.equal(await js(`$("detail").textContent.includes("Remove file") || !!document.querySelector("img")`), false);
   assert.equal(cleanup("select").length, 2);
+  // As the server answers today, playback is unknown for every file: one plain sentence, no removal controls.
+  const known = watch;
+  watch = known.map(item => ({...item, active:null, played:null}));
+  await js(`$("close").click()`);
+  await listed();
+  assert.equal(await js(`$("detail").querySelectorAll("button").length`), 0);
+  assert.deepEqual(await js(`[...$("detail").children].filter(e => e.tagName === "P").map(p => p.textContent)`),
+    ["Files can’t be removed here yet: the inbox can’t tell whether someone is watching them. They stay in Watch Later."]);
+  assert.equal(await js(`$("detail").querySelectorAll("article p, article small").length`), 0);
+  watch = known;
+  await js(`$("close").click()`);
+  await listed();
   const ownerCleanup = requests.filter(r => r.url.includes("/cleanup/")).length;
   await js(`$("close").click(); $("logout").click()`);
   await until(`!$("login").hidden`);
+  assert.equal(await js(setupOffered), false);
   await js(`$("access").value="token"; $("secret").value="CANARY-device"; $("login").requestSubmit()`);
-  await until(`$("jobs").children.length === 3`);
+  await until(`$("jobs").children.length === ${jobList.length}`);
   assert.equal(await js(`$("owner").hidden && !$("jobs").textContent.includes("Inspect")`), true);
   await hosted("phone");
   await js(`document.querySelector("[data-tab=add]").click(); $("kind").value="stream"; source();
@@ -379,7 +571,7 @@ try {
   assert.equal(await js(`($("watch")?.getClientRects().length ?? 0) + $("detail").children.length`), 0);
   assert.equal(await js(`$("modal").open`), false);
   await js(`document.querySelector("[data-tab=queue]").click()`);
-  await until(`!$("queue").hidden && $("jobs").children.length === 3`);
+  await until(`!$("queue").hidden && $("jobs").children.length === ${jobList.length}`);
   assert.equal(requests.filter(r => r.url.includes("/cleanup/")).length, ownerCleanup);
   await js(`document.querySelector("#jobs button").click()`);
   await until(`$("notice").textContent === "Request accepted."`);
@@ -392,6 +584,17 @@ try {
   const count = submissions().length;
   await send("Page.navigate", {url:origin+"/share"});
   await until(`typeof shared !== "undefined" && shared.includes("CANARY-share") && !$("login").hidden`);
+  // A fresh visit offers setup again; the server's refusal says why in plain words and removes the choice.
+  for (const [status, message] of [[409, "The owner already exists. Sign in with the owner password."],
+      [403, "First setup is not open here. Sign in with the owner password or a device token."]]) {
+    setupStatus = status;
+    // The first round uses the page's own choice; the second puts it back as a new visit would.
+    if (!await js(setupOffered)) await js(`$("access").add(new Option("First setup", "setup"))`);
+    await js(`$("access").value="setup";
+      $("secret").value="CANARY-password"; $("notice").textContent=""; $("login").requestSubmit()`);
+    await until(`$("notice").textContent === ${JSON.stringify(message)}`);
+    assert.deepEqual(await js(`[${setupOffered}, $("access").value, $("login").hidden]`), [false, "password", false]);
+  }
   await js(`$("access").value="token"; $("secret").value="CANARY-device"; $("login").requestSubmit()`);
   await until(`$("paste").value.includes("CANARY-share") && !$("add").hidden`);
   assert.equal(submissions().length, count);
@@ -402,7 +605,7 @@ try {
   assert.ok(submissions().at(-1).postData.includes("CANARY-share"));
   assert.ok(requests.every(r => !r.url.includes("CANARY") && !r.postData?.includes("CANARY-stream")));
   assert.deepEqual(errors, []);
-  console.log(`360px Chromium: ${vectors.length} local stream checks, confirmation, hosted matches, share, roles, queue, Watch Later cleanup and expiry passed`);
+  console.log(`360px Chromium: ${vectors.length} local stream checks, confirmation, hosted matches, share, roles, queue, labels, controls, Watch Later cleanup, setup, expiry and 10 phone-width audits passed`);
 } finally {
   clearTimeout(timer);
   if (browser.exitCode === null && !browser.signalCode) {
