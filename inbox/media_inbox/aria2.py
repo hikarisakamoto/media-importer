@@ -9,6 +9,12 @@ is added paused and started only after the engine shows it carries the size and 
 (`Rpc.start_guarded`); a download without them is removed unstarted and counts as a failed attempt,
 as does an `addUri` the engine refuses.
 
+When a gate lapses (the egress proof, or the staging storage's health) the poll pauses every active
+transfer. A transfer it paused that way, and that still has the size it was given, is then recorded
+with `Queue.hold`: the job waits as `paused` with a resume of the inbox's own pending. That resume
+runs on the path a person's Resume takes, once the egress gate, the storage and the engine's
+readiness (`Driver.gate`) are all open again. A pause a person asked for is never resumed here.
+
 Log lines go to standard error as `media-inbox: <event> (<code>)` and carry only fixed codes and
 counts, never a URL or engine text.
 """
@@ -23,7 +29,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .db import Conflict
+from .db import PAUSED_BY_INBOX, Conflict, Queue
 from .discard import discard
 from .egress import enforced
 from .rpc import RpcError, RpcRefused, Unguarded
@@ -89,6 +95,12 @@ def classify(code):
     return "review"
 
 
+def _fits(job, row):
+    """The engine reports no other length than the one reserved, and has written no more than it."""
+    return (int(row["totalLength"]) in (0, job["expected_size"])
+            and int(row["completedLength"]) <= job["expected_size"])
+
+
 class Driver:
     def __init__(self, queue, rpc, *, storage, gate=enforced, incoming=Path("/data/downloads/incoming"),
                  clock=time.monotonic):
@@ -99,6 +111,7 @@ class Driver:
         self.lock = threading.Lock()
         self.orphans = None  # unowned live transfers at the last poll; None before the first one
         self.held_at = None  # clock time of the last "dispatch held" line; None while not held
+        self.pausing = set()  # transfers this process paused because a gate closed, until seen paused
 
     @property
     def gate(self):
@@ -112,13 +125,7 @@ class Driver:
         self.egress = egress
 
     def _gate(self, job_id, size):
-        if self.egress(job_id, size) is not True:
-            return False
-        try:
-            self._ready()
-        except RpcError:
-            return False
-        return True
+        return self.egress(job_id, size) is True and self._ready_now()
 
     def _check(self, job_id, size):
         if self.egress(job_id, size) is not True:
@@ -137,6 +144,14 @@ class Driver:
                 _log("dispatch held", "engine-unguarded")
             raise NotReady from None
         self.held_at = None
+
+    def _ready_now(self):
+        """`_ready` as a yes or no: False while it would raise, an engine that does not answer included."""
+        try:
+            self._ready()
+        except RpcError:
+            return False
+        return True
 
     def _discard(self, gid):
         """Remove a download that never started, and its result if the engine kept one."""
@@ -257,6 +272,9 @@ class Driver:
         rows = self.rpc.snapshot()
         healthy = self.storage.healthy()
         allowed = self.egress(None, 0) is True
+        closed = not healthy or not allowed
+        ready = None  # the engine's readiness, asked once and only for a job the inbox paused itself
+        self.pausing &= rows.keys()
         owned = {j["dispatch_key"]: "/downloads/" + j["id"] for j in jobs}
         orphans = [gid for gid, row in rows.items()
                    if row["status"] in {"active", "waiting", "paused"} and owned.get(gid) != row["dir"]]
@@ -288,14 +306,20 @@ class Driver:
                 job = self.queue.get(job["id"])
             if (row and row["status"] in {"active", "waiting"}
                     and job["control"] not in {"cancel", "keep"}
-                    and (not healthy or not allowed
-                         or int(row["totalLength"]) not in (0, job["expected_size"])
-                         or int(row["completedLength"]) > job["expected_size"])):
+                    and (closed or not _fits(job, row))):
                 self.rpc.call("forcePause", gid)
+                if _fits(job, row):
+                    self.pausing.add(gid)
                 continue
-            if (not healthy or not allowed) and job["control"] == "resume":
-                continue
-            self._observe(job, row)
+            if job["control"] == "resume":
+                if closed:
+                    continue  # a person's resume and the inbox's own both wait for the gates
+                if Queue.held(job):
+                    if ready is None:
+                        ready = self._ready_now()
+                    if not ready:
+                        continue  # the inbox's own also waits until new work may reach the engine
+            self._observe(job, row, closed)
 
     def _record(self, count):
         """Keep the orphan count for dispatch and, in the database, for the health check."""
@@ -307,7 +331,7 @@ class Driver:
             _log(f"unowned transfers={count}", "engine-orphans")
         self.orphans = count
 
-    def _observe(self, job, row):
+    def _observe(self, job, row, closed=False):
         jid, gid = job["id"], job["aria2_gid"]
         status = row["status"] if row else "missing"
         live = status in {"active", "waiting", "paused"}
@@ -337,10 +361,18 @@ class Driver:
                 self.rpc.call("forceRemove", gid)
                 return
             self.queue.finish_control(jid, action)
+            if Queue.held(job):
+                _log("download resumed", PAUSED_BY_INBOX)
             if status == "removed":
                 self.queue.transition(jid, "link-expired")
                 return
         if status == "paused":
+            if (gid in self.pausing or closed) and _fits(job, row):
+                # Paused by this poll because a gate closed (or seen paused while one is closed).
+                self.pausing.discard(gid)
+                self.queue.hold(jid, gid)
+                _log("download paused", PAUSED_BY_INBOX)
+                return
             self.queue.request_control(jid, "pause")
             self.queue.finish_control(jid, "pause")
             return

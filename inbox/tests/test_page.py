@@ -67,10 +67,19 @@ def called(tree, names):
     return found
 
 
+def constants(tree):
+    """Module-level names bound to a string, such as `PAUSED_BY_INBOX = "paused-by-inbox"`."""
+    return {target.id: text(node.value) for node in tree.body if isinstance(node, ast.Assign) and text(node.value)
+            for target in node.targets if isinstance(target, ast.Name)}
+
+
 def keywords(tree, names):
-    """String values passed as one of the keyword arguments `names`."""
-    return {text(kw.value) for node in ast.walk(tree) if isinstance(node, ast.Call)
-            for kw in node.keywords if kw.arg in names and text(kw.value)}
+    """String values passed as one of the keyword arguments `names`, written out or as a module constant."""
+    bound = constants(tree)
+    values = [kw.value for node in ast.walk(tree) if isinstance(node, ast.Call)
+              for kw in node.keywords if kw.arg in names]
+    return {text(value) or (bound.get(value.id) if isinstance(value, ast.Name) else None)
+            for value in values} - {None}
 
 
 def assigned(tree, name):
@@ -161,10 +170,11 @@ def reply_codes():
     return codes
 
 
-def offered(controls, action, state, reason):
+def offered(controls, action, state, reason, code=None):
     """The page's rule, as inbox.js `allowed()` states it."""
     set_aside = not reason or reason in table("SET_ASIDE")
-    return state in controls[action] or (action == "cancel" and state in UNCHECKED["cancel"] and set_aside)
+    return (state in controls[action] or (action == "cancel" and state in UNCHECKED["cancel"] and set_aside)
+            or (action == "pause" and state == "paused" and code in table("INBOX_PAUSED")))
 
 
 class PageTables(unittest.TestCase):
@@ -217,6 +227,31 @@ class PageTables(unittest.TestCase):
                         self.assertEqual(offered(controls, action, state, reason), accepted)
                     with queue._write() as conn:  # only one job may be organising at a time
                         conn.execute("UPDATE jobs SET state='cancelled', control=NULL WHERE id=?", (job,))
+
+    def test_a_job_the_inbox_paused_offers_what_the_server_accepts(self):
+        # The page knows such a job by its code (INBOX_PAUSED): the code the queue stores when the
+        # engine poll pauses a download because a gate closed. A person's Pause then keeps it paused.
+        controls = {action: set(states) for action, states in table("CONTROLS").items()}
+        codes = set()
+        with tempfile.TemporaryDirectory() as folder:
+            queue = db.Queue(Path(folder) / "inbox.sqlite")
+            for n, action in enumerate(sorted(controls)):
+                job, key = queue.submit(f"example-held-{action}", submitter="test"), f"{n:016x}"
+                with queue._write() as conn:
+                    conn.execute("UPDATE jobs SET state='downloading', aria2_gid=?, dispatch_key=?, "
+                                 "dispatch_status='confirmed' WHERE id=?", (key, key, job))
+                queue.hold(job, key)
+                row = queue.get(job)
+                codes.add(row["last_error_code"])
+                try:
+                    queue.request_control(job, action)
+                    accepted = True
+                except db.Conflict:
+                    accepted = False
+                with self.subTest(action=action):
+                    self.assertEqual(row["state"], "paused")
+                    self.assertEqual(offered(controls, action, "paused", None, row["last_error_code"]), accepted)
+        self.assertEqual(set(table("INBOX_PAUSED")), codes)
 
     def test_set_aside_reviews_are_the_ones_without_a_snapshot(self):
         dispatched = passed({"review_dispatch": coded_methods()["review_dispatch"]})

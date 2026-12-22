@@ -128,6 +128,7 @@ async function fixture({requestId, request}) {
       case "/api/v1/jobs/A/inspect": data = {items:[{name:hostile, role:"video", size:5 * 2**30 + 2**29}]}; break;
       case "/api/v1/jobs/C/inspect": data = {items:[{name:"media.unknown", role:"unknown", size:500, confirm:"discard"}]}; break;
       case "/api/v1/jobs/B/pause": responseCode = 202; break;
+      case "/api/v1/jobs/H1/pause": responseCode = 202; break;
       case `/api/v1/jobs/${path.split("/")[4]}/cancel`: responseCode = 202; break;
       case "/api/v1/healthz": responseCode = 503; data = {ready:false, reasons:["egress", "unknown-check"]}; break;
       case "/api/v1/status": data = {imports:{paused:false}, limits}; break;
@@ -290,6 +291,7 @@ try {
     {id:"R1", state:"review", provider:"direct", review_reason:"sample"},
     {id:"D1", state:"review", provider:"direct", review_reason:"dispatch-refused"},
     {id:"P1", state:"review", provider:"direct", review_reason:"placement-failed"},
+    {id:"H1", state:"paused", provider:"direct", last_error_code:"paused-by-inbox"},
     {id:"U1", state:"teleporting", provider:"direct", last_error_code:"cosmic-ray"},
     {id:"U2", state:"failed", provider:"direct", last_error_code:"constructor"});
   await js(`$("refresh").click()`);
@@ -302,15 +304,18 @@ try {
   // through Queue.review_dispatch (inbox/tests/test_page.py ties this list to the server).
   const setAside = job => ["review", "quarantine"].includes(job.state) &&
     (!job.review_reason || job.review_reason === "dispatch-refused");
+  // A download the inbox paused itself resumes by itself: its card says so instead of "Press Resume".
+  const inboxPaused = job => job.state === "paused" && job.last_error_code === "paused-by-inbox";
   jobList.forEach((job, n) => {
     const shown = cards[n], code = job.review_reason || job.last_error_code;
     assert.equal(shown.head, `auto · direct · ${labels[job.state]?.[0] ?? job.state}`, job.id);
     assert.equal(shown.small, [job.id, job.state, code].filter(Boolean).join(" · "), job.id);
-    if (labels[job.state]?.[1] && !setAside(job)) assert.ok(shown.text.includes(labels[job.state][1]), job.id);
+    if (labels[job.state]?.[1] && !setAside(job)) assert.equal(shown.text.includes(labels[job.state][1]), !inboxPaused(job), job.id);
     assert.deepEqual(shown.reason, code ? [[code, {"retry-exhausted":"Eight attempts failed. Retry later, or check the link.",
       sample:"This looks like a short sample, not the full video.", "cosmic-ray":"cosmic-ray",
       "dispatch-refused":"The download could not be started safely.",
       "placement-failed":"Adding to the library kept failing. The owner can fix the title, confirm again or delete it.",
+      "paused-by-inbox":"The inbox paused it because downloads could not run. It resumes by itself.",
       constructor:"constructor"}[code]]] : [], job.id);
   });
   assert.ok(states.every(state => labels[state][0] !== state && /^[A-Z]/.test(labels[state][0])));
@@ -320,12 +325,21 @@ try {
   const held = job => ["review", "quarantine"].includes(job.state);
   const offers = await js(`[...$("jobs").children].map(a => [...a.querySelectorAll("button")].map(b => b.textContent))`);
   jobList.forEach((job, n) => assert.deepEqual(offers[n], [
-    ...({downloading:["Pause"], paused:["Resume"], failed:["Retry"]}[job.state] ?? []),
+    ...({downloading:["Pause"], paused:inboxPaused(job) ? ["Pause", "Resume"] : ["Resume"], failed:["Retry"]}[job.state] ?? []),
     ...(cancellable.includes(job.state) || setAside(job) ? ["Cancel"] : []),
     ...(held(job) && !setAside(job) ? ["Inspect"] : []),
     ...(job.state === "pending-selection" ? ["Choose file"] : [])], `${job.id} ${job.state}`));
   assert.deepEqual(["D1", "P1"].map(id => offers[jobList.findIndex(job => job.id === id)]), [["Cancel"], ["Inspect"]]);
   assert.ok((await cardText("D1")).includes("set aside before its files could be checked"));
+  {
+    const n = jobList.findIndex(inboxPaused), before = requests.length;
+    await js(`$("notice").textContent = "";
+      [...$("jobs").children[${n}].querySelectorAll("button")].find(b => b.textContent === "Pause").click()`);
+    await until(`$("notice").textContent === "Request accepted."`);
+    const sent = requests.slice(before).find(r => r.url.endsWith("/pause"));
+    assert.equal(sent?.url, `${origin}/api/v1/jobs/H1/pause`);
+    assert.equal(sent.method, "POST");
+  }
   for (const [state, reason] of [["resolving"], ["link-expired"], ["review"], ["review", "dispatch-refused"]]) {
     const n = jobList.findIndex(job => job.state === state && job.review_reason === reason);
     const before = requests.length;

@@ -77,7 +77,8 @@ const REASONS = {
   "alternate-version": "Another version of this title is already in the library.",
   "placement-held": "Adding to the library is on hold. The inbox tries again in 10 minutes.",
   "dispatch-refused": "The download could not be started safely.",
-  "placement-failed": "Adding to the library kept failing. The owner can fix the title, confirm again or delete it."
+  "placement-failed": "Adding to the library kept failing. The owner can fix the title, confirm again or delete it.",
+  "paused-by-inbox": "The inbox paused it because downloads could not run. It resumes by itself."
 };
 // Refusals the server names in a reply ("reason", else "error"). Plain status words cover the rest.
 const REFUSALS = {
@@ -135,9 +136,13 @@ const CONTROLS = {
 };
 // Review reasons the server gives without a snapshot of the files (Queue.review_dispatch).
 const SET_ASIDE = ["dispatch-refused"];
+// The code of a paused job the inbox paused itself (Queue.hold). It resumes by itself; Pause keeps it paused.
+const INBOX_PAUSED = ["paused-by-inbox"];
 const unchecked = job => ["review", "quarantine"].includes(job.state) &&
   (!job.review_reason || SET_ASIDE.includes(job.review_reason));
-const allowed = (action, job) => CONTROLS[action].includes(job.state) || (action === "cancel" && unchecked(job));
+const inboxPaused = job => job.state === "paused" && INBOX_PAUSED.includes(job.last_error_code);
+const allowed = (action, job) => CONTROLS[action].includes(job.state) || (action === "cancel" && unchecked(job)) ||
+  (action === "pause" && inboxPaused(job));
 // Only the table's own entries: a code such as "constructor" must not reach Object.prototype.
 const entry = (table, code) => typeof code === "string" && Object.prototype.hasOwnProperty.call(table, code) ?
   table[code] : undefined;
@@ -393,7 +398,7 @@ async function choose(job) {
 // What happened in plain words, with the codes kept as small text a person can quote.
 function explain(parent, job) {
   const help = unchecked(job) ? "It was set aside before its files could be checked. Cancel it, then add it again if you still want it."
-    : (entry(STATES, job.state) || ["", ""])[1];
+    : inboxPaused(job) ? "" : (entry(STATES, job.state) || ["", ""])[1];
   if (help) node(parent, "p", help);
   const code = job.review_reason || job.last_error_code;
   if (code) node(parent, "p", entry(REASONS, code) || code).title = code;
