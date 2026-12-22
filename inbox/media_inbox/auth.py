@@ -66,26 +66,36 @@ class Auth:
             raise Denied(403)
 
     def _attempt(self, request):
+        """Reserve one of the ten sign-in attempts per five minutes, shared by every caller.
+
+        The reservation is committed before verification, so a refused attempt still counts after
+        a restart and parallel attempts cannot overrun the limit. A successful attempt gives its
+        reservation back (`_release`): only refusals use up the limit.
+        """
         self._check(request)
         if request.bearer is not None or request.cookie is not None:
             raise Denied(400)
-        # Commit before verification so rejected logins count across restarts.
         with self.queue._write() as db:
             now = self.queue.clock()
             db.execute("DELETE FROM login_attempts WHERE at <= ?", (now - 300,))
             if db.execute("SELECT count(*) FROM login_attempts").fetchone()[0] >= 10:
                 raise Denied(429)
-            db.execute("INSERT INTO login_attempts VALUES(?)", (now,))
+            return db.execute("INSERT INTO login_attempts VALUES(?)", (now,)).lastrowid, now
+
+    @staticmethod
+    def _release(db, attempt):
+        db.execute("DELETE FROM login_attempts WHERE rowid=? AND at=?", attempt)
 
     def setup(self, request, password):
         if not request.restricted_setup:
             raise Denied(403)
-        self._attempt(request)
+        attempt = self._attempt(request)
         salt = secrets.token_bytes(32)
         verifier = _hash(password, salt)
         with self.queue._write() as db:
             if not db.execute("INSERT OR IGNORE INTO owner VALUES(1,?,?)", (salt, verifier)).rowcount:
                 raise Denied(409)
+            self._release(db, attempt)
 
     def _signature(self, value):
         return hmac.digest(self.key, b"inbox-session:" + value.encode(), "sha256").hex()
@@ -108,7 +118,7 @@ class Auth:
         return row[0]
 
     def login(self, request, *, password=None, token=None):
-        self._attempt(request)
+        attempt = self._attempt(request)
         if (password is None) == (token is None):
             raise Denied(400)
         if password is not None:
@@ -122,6 +132,7 @@ class Auth:
             db.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
             value = secrets.token_urlsafe(32)
             db.execute("INSERT INTO sessions VALUES(?,?,?)", (_digest(value), device, now + LIFETIME))
+            self._release(db, attempt)
             return _cookie(f"{value}.{self._signature(value)}")
 
     def _authorize(self, db, request, action):

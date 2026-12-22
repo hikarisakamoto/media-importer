@@ -95,3 +95,32 @@ class AuthTests(unittest.TestCase):
         self.rejected(429, self.session, token=secrets.token_urlsafe())
         self.now += 300
         self.rejected(401, self.session, token=secrets.token_urlsafe())
+
+    def columns(self):
+        with self.queue._connection() as db:
+            return [tuple(row) for row in db.execute("PRAGMA table_info(login_attempts)")]
+
+    def test_only_refused_attempts_count(self):
+        shape = self.columns()
+        self.owner()  # a successful setup and sign-in
+        for _ in range(10):
+            self.session(password=self.password)
+        self.session(password=self.password)  # the eleventh success is not refused
+        with self.queue._connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM login_attempts").fetchone()[0], 0)
+        for _ in range(10):
+            self.rejected(401, self.session, password=self.password + "x")
+        self.rejected(429, self.session, password=self.password)  # the limit holds for everyone
+        with self.queue._connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM login_attempts").fetchone()[0], 10)
+        self.now += 300
+        self.session(password=self.password)
+        self.assertEqual(self.columns(), shape)
+        self.assertEqual([column[1:3] for column in shape], [("at", "REAL")])
+
+    def test_refused_setup_counts_and_a_successful_one_does_not(self):
+        self.rejected(400, self.auth.setup, SETUP, "short")
+        self.auth.setup(SETUP, self.password)
+        self.rejected(409, self.auth.setup, SETUP, self.password)
+        with self.queue._connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM login_attempts").fetchone()[0], 2)

@@ -141,7 +141,8 @@ curl -s https://media.example.test/share --data-urlencode 'url=https://files.exa
 
 Creates the owner. Accepted only while the inbox runs with `INBOX_SETUP=true`, only from the gateway, and
 only once (`409` after). Body `{"password":"…"}`, 12 to 1024 characters. Needs the `Origin` header. Reply
-`201 {"created":true}`. Counts towards the sign-in limit below.
+`201 {"created":true}`. A refused setup counts towards the sign-in limit below; a successful one does
+not.
 
 ```sh
 read -rs PASSWORD; jq -n --arg password "$PASSWORD" '{password: $password}' |
@@ -153,8 +154,12 @@ read -rs PASSWORD; jq -n --arg password "$PASSWORD" '{password: $password}' |
 
 Body `{"password":"…"}` (owner) or `{"token":"…"}` (device). Needs the `Origin` header and no other
 credentials. Reply `200 {"signed_in":true}` with `Set-Cookie: __Host-inbox=…; Secure; HttpOnly;
-SameSite=Strict`. At most ten attempts in five minutes for all callers together, successful ones
-included; then `429`.
+SameSite=Strict`. After ten refused attempts in five minutes, counted for all callers together, every
+sign-in is answered `429` until the oldest refusal is five minutes old. Successful sign-ins are not
+counted. The limit is not kept per client: every request reaches the inbox from the gateway's address
+and carries no client identity the inbox could trust, so it cannot tell one device from another. A
+caller who keeps sending wrong passwords therefore blocks everyone's sign-in, though sessions already
+open keep working.
 
 ```sh
 read -rs PASSWORD; jq -n --arg password "$PASSWORD" '{password: $password}' |

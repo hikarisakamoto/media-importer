@@ -30,6 +30,9 @@ There are no released images yet.
   of always `invalid-input`; a provider item sent while the provider is disabled is `provider-disabled`.
   The codes and one sentence each are in `docs/interface.md` under "Refusal reasons", and the
   command-line client prints that sentence.
+- Only refused sign-ins count towards the limit of ten in five minutes (`POST /api/v1/login` and
+  `/setup`). Successful ones no longer do, so a household signing in normally cannot lock everyone out.
+  The limit is still shared by all callers. The `login_attempts` table keeps its shape.
 
 ### Removed
 
