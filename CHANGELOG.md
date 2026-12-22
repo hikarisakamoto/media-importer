@@ -148,3 +148,6 @@ There are no released images yet.
   `provider-disabled` and `denied` in a reply. A review set aside as `dispatch-refused` offers Cancel, the
   one control the server accepts for it, instead of Inspect, which it refuses. The page's sentences for
   refused links now agree with the table in `docs/interface.md`.
+- Every request for the provider's file list (`POST /api/v1/torbox/matches` and `catalogue`) called the
+  provider, so a page left open or a script could use up the provider's rate limit, which holds all
+  provider downloads for at least a minute. One listing now answers every request for 30 seconds.

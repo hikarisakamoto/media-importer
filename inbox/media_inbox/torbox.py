@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import threading
 import unicodedata
 from dataclasses import replace
 from urllib.parse import unquote, urlencode
@@ -15,6 +16,7 @@ from .inventory import VIDEO, sanitise
 from .limits import Limits
 
 RELAY_STREAMS = 4  # relay.Relay.slots: upstream streams the relay serves at once, over every transfer
+CATALOGUE_FOR = 30  # seconds one provider listing answers catalogue requests
 
 
 def _safe(value, key):
@@ -37,6 +39,7 @@ class TorBox(Direct):
         self.settings, self.secret, self.api = settings, secret, api
         # Every download goes through the relay; the engine never sees the provider's link.
         self.relay = relay
+        self._listing, self._listed = threading.Lock(), None    # the catalogue kept for CATALOGUE_FOR
 
     def tick(self):
         if self.api is not None and self.settings.torbox_auth != "disabled":
@@ -150,8 +153,21 @@ class TorBox(Direct):
         return result
 
     def catalogue(self):
-        """Bounded owner-only comparison page. No input from the paste or download links."""
+        """Bounded comparison page. No input from the paste or download links.
+
+        One provider listing answers every request for CATALOGUE_FOR seconds, whoever asks, so an open
+        page or a script cannot use up the provider's rate limit. A refusal or a fault is not kept, and
+        the gates are asked on every request.
+        """
         account = self._account()
+        self._allowed(None)
+        with self._listing:    # requests that arrive together share one provider call
+            now = self.queue.clock()
+            if self._listed is None or not 0 <= now - self._listed[0] < CATALOGUE_FOR:
+                self._listed = now, self._list_all(account)
+            return self._listed[1]
+
+    def _list_all(self, account):
         rows = self._call(None, account, "mylist", {"limit": 50})
         if not isinstance(rows, list) or len(rows) > 50:
             raise Rejected("invalid-response")
