@@ -197,7 +197,11 @@ What the database holds, and what it does not:
 - A direct link is stored only as AES-GCM ciphertext under the link key, bound to the job id and the
   link's SHA-256. The ciphertext is deleted when the job is cancelled or imported. Duplicate detection uses
   the SHA-256 alone.
-- A provider job stores only numeric item and file numbers.
+- A provider job stores only numeric item and file numbers, and, when `IMPORT_AUTO_ACCEPT=true`, the
+  provider's file label (without its extension) as the job's title in place of a typed one.
+- The job list and detail show the owner, and nobody else, a title read from the stored names (the
+  library path of the job's files, else its typed title or provider label) and brought into the title
+  alphabet ([invariants.md](invariants.md), rule 4). The title itself is not stored.
 - Device tokens and session values are stored as SHA-256 digests. The owner password is stored as a salt
   and a PBKDF2-SHA256 verifier (600,000 iterations).
 - Errors are fixed codes such as `object-missing` or `retry-exhausted`. No URL, provider reply text or

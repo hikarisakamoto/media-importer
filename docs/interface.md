@@ -229,6 +229,13 @@ A job is shown with these fields: `id`, `state`, `created_at`, `updated_at`, `ca
 (`POST /api/v1/jobs/<id>/forget`) or its files were removed through the removal routes, otherwise
 `false`. The states are listed in [architecture.md](architecture.md#the-queue).
 
+For the owner's own session alone, a job also has `title`: its name in the library once it has a plan
+or a placed file (the file name without extension for one video, the top folder for several), else the
+title given at submission or the provider's file label stored in its place, else `null`. It is brought
+into the title alphabet (letters, digits, spaces and `_'(),&+.-`; anything else becomes a space or, for
+brackets and colons, a parenthesis or ` -`) and cut to 120 characters. A device, by token or session,
+never gets the field. See [invariants.md](invariants.md), rule 4.
+
 ### `POST /api/v1/jobs`
 
 Any signed-in caller. Queues one source. The body is one of:

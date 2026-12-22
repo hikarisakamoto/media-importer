@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import io
 import json
@@ -9,7 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from media_inbox.auth import Auth, COOKIE, Request
 from media_inbox.db import Conflict, Queue
@@ -508,6 +509,118 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.post(dict(url=URL))[0], 201)
         self.assertEqual([(job["state"], job["forgotten"]) for job in self.get("jobs")["jobs"]],
                          [("queued", False), ("imported", True)])
+
+    def owned(self, route):
+        status, body = self.api.handle(self.owner, "GET", "/api/v1/" + route)
+        self.assertEqual(status, 200)
+        return body
+
+    def placed(self, job, *paths):
+        """Library plan rows, as Imports.confirm writes them."""
+        with self.queue._write() as db:
+            for n, path in enumerate(paths):
+                db.execute("INSERT INTO files(job_id,path_in_job,final_path,role,size,state) "
+                           "VALUES(?,?,?,?,1,'planned')",
+                           (job, f"part-{n}", path, "subtitle" if path.endswith(".srt") else "video"))
+
+    def hint(self, job, value):
+        """A stored title_hint, as a submission, the provider adapter or an older database leaves it."""
+        with self.queue._write() as db:
+            db.execute("UPDATE jobs SET title_hint=? WHERE id=?", (value, job))
+
+    def test_titles_go_to_the_owner_session_alone(self):
+        ident = self.post(dict(url=URL, title="Example Film"))[1]["id"]
+        self.assertEqual(self.owned("jobs")["jobs"][0]["title"], "Example Film")
+        self.assertEqual(self.owned("jobs/" + ident)["title"], "Example Film")
+        device_session = Request(ORIGIN, cookie=self.auth.login(Request(ORIGIN), token=self.device.bearer)
+                                 .split(";")[0].split("=", 1)[1])
+        for actor in (self.device, device_session):
+            for route in ("jobs", "jobs?state=queued", "jobs/" + ident):
+                with self.subTest(actor=actor, route=route):
+                    status, body = self.api.handle(actor, "GET", "/api/v1/" + route)
+                    self.assertEqual(status, 200)
+                    self.assertNotIn("title", body["jobs"][0] if "jobs" in body else body)
+                    self.assertNotIn("Example", json.dumps(body))
+
+    def test_a_title_comes_from_the_library_name_then_the_stored_hint(self):
+        jobs = [self.queue.submit(f"fixture-{n}", submitter="phone") for n in range(6)]
+        self.placed(jobs[0], "Example Film (2001)/Example Film (2001).mkv",
+                    "Example Film (2001)/Example Film (2001).en.srt")
+        self.hint(jobs[0], "Typed Title")
+        self.placed(jobs[1], "Example Show/Season 01/Example Show S01E02.mkv")
+        self.placed(jobs[2], "Example Show/Season 01/Example Show S01E03.mkv",
+                    "Example Show/Season 01/Example Show S01E04.mkv")
+        self.hint(jobs[3], "Typed Title")
+        self.hint(jobs[4], "Example.Show.S01E05.1080p.WEB-DL[group]")  # a provider's file label
+        expected = ["Example Film (2001)", "Example Show S01E02", "Example Show", "Typed Title",
+                    "Example.Show.S01E05.1080p.WEB-DL(group)", None]
+        listed = {job["id"]: job["title"] for job in self.owned("jobs")["jobs"]}
+        self.assertEqual([listed[job] for job in jobs], expected)
+        self.assertEqual([self.owned("jobs/" + job)["title"] for job in jobs], expected)
+
+    def test_hostile_stored_titles_come_out_normalised_and_capped(self):
+        values = {
+            "Film\x1b[31m\x00\x7fred": "Film (31m red",
+            "‮elif‬ ⁦Show⁩": "elif Show",
+            "../../etc/passwd": "etc passwd",
+            "a\\b/c": "a b c",
+            "https://example.org/a.mkv?token=x": "https - example.org a.mkv token x",
+            "<b>bold</b>": "(b)bold( b)",
+            "word " * 60: ("word " * 24).strip(),
+            "​﻿": None,
+            "::// ..": None,
+        }
+        jobs = {}
+        for n, value in enumerate(values):
+            jobs[value] = self.queue.submit(f"fixture-{n}", submitter="phone")
+            self.hint(jobs[value], value)
+        listed = {job["id"]: job["title"] for job in self.owned("jobs?limit=100")["jobs"]}
+        for value, expected in values.items():
+            with self.subTest(value=value):
+                title = listed[jobs[value]]
+                self.assertEqual(title, expected)
+                self.assertEqual(self.owned("jobs/" + jobs[value])["title"], expected)
+                if title is not None:
+                    self.assertLessEqual(len(title), 120)
+                    self.assertTrue(title.isprintable())
+                    for forbidden in ("/", "\\", ":", "<", ">", "‮", "⁦"):
+                        self.assertNotIn(forbidden, title)
+        self.assertEqual(len("word " * 60), 300)
+
+    def test_a_job_without_a_title_shows_nothing_of_its_link(self):
+        direct = self.post(dict(url=URL))[1]["id"]
+        provider = self.post(dict(url="torbox:42/7"))[1]["id"]
+        for job in (direct, provider):
+            with self.subTest(job=job):
+                shown = self.owned("jobs/" + job)
+                self.assertIsNone(shown["title"])
+                self.assertNotIn("CANARY", json.dumps(shown))
+                self.assertNotIn("example.org", json.dumps(shown))
+                self.assertNotIn("42", json.dumps({**shown, "id": "", "created_at": 0, "updated_at": 0}))
+        self.assertEqual([job["title"] for job in self.owned("jobs")["jobs"]], [None, None])
+
+    def test_the_job_list_reads_titles_with_one_query_for_the_page(self):
+        statements = []
+        real = self.queue._connection
+
+        @contextlib.contextmanager
+        def traced():
+            with real() as db:
+                db.set_trace_callback(lambda sql: statements.append(sql) if "SELECT" in sql else None)
+                yield db
+
+        def count(limit):
+            statements.clear()
+            with patch.object(self.queue, "_connection", traced):
+                jobs = self.owned(f"jobs?limit={limit}")["jobs"]
+            self.assertEqual(len(jobs), limit)
+            return len(statements)
+
+        for n in range(30):
+            job = self.queue.submit(f"fixture-{n}", submitter="phone")
+            self.placed(job, f"Example {n}/Example {n}.mkv")
+        self.assertEqual(count(1), count(30))
+        self.assertEqual(count(30), 3)    # the session, the page of jobs and their library names
 
     def test_browser_account_lifecycle_and_restricted_setup(self):
         server = SimpleNamespace(jobs=self.api, trusted_peers=set())
