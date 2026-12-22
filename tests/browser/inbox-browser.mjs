@@ -288,6 +288,8 @@ try {
   jobList.push(...states.map((state, n) => ({id:`S${n}`, state, provider:"direct"})),
     {id:"F1", state:"failed", provider:"direct", last_error_code:"retry-exhausted"},
     {id:"R1", state:"review", provider:"direct", review_reason:"sample"},
+    {id:"D1", state:"review", provider:"direct", review_reason:"dispatch-refused"},
+    {id:"P1", state:"review", provider:"direct", review_reason:"placement-failed"},
     {id:"U1", state:"teleporting", provider:"direct", last_error_code:"cosmic-ray"},
     {id:"U2", state:"failed", provider:"direct", last_error_code:"constructor"});
   await js(`$("refresh").click()`);
@@ -296,14 +298,19 @@ try {
     small:a.querySelector("small").textContent, text:a.textContent,
     reason:[...a.querySelectorAll("p[title]")].map(p => [p.title, p.textContent])}))`);
   const labels = await js(`STATES`);
+  // A review set aside before its files were checked has no snapshot: no reason, or one the server gives
+  // through Queue.review_dispatch (inbox/tests/test_page.py ties this list to the server).
+  const setAside = job => ["review", "quarantine"].includes(job.state) &&
+    (!job.review_reason || job.review_reason === "dispatch-refused");
   jobList.forEach((job, n) => {
     const shown = cards[n], code = job.review_reason || job.last_error_code;
     assert.equal(shown.head, `auto · direct · ${labels[job.state]?.[0] ?? job.state}`, job.id);
     assert.equal(shown.small, [job.id, job.state, code].filter(Boolean).join(" · "), job.id);
-    const setAside = ["review", "quarantine"].includes(job.state) && !job.review_reason;
-    if (labels[job.state]?.[1] && !setAside) assert.ok(shown.text.includes(labels[job.state][1]), job.id);
+    if (labels[job.state]?.[1] && !setAside(job)) assert.ok(shown.text.includes(labels[job.state][1]), job.id);
     assert.deepEqual(shown.reason, code ? [[code, {"retry-exhausted":"Eight attempts failed. Retry later, or check the link.",
       sample:"This looks like a short sample, not the full video.", "cosmic-ray":"cosmic-ray",
+      "dispatch-refused":"The download could not be started safely.",
+      "placement-failed":"Adding to the library kept failing. The owner can fix the title, confirm again or delete it.",
       constructor:"constructor"}[code]]] : [], job.id);
   });
   assert.ok(states.every(state => labels[state][0] !== state && /^[A-Z]/.test(labels[state][0])));
@@ -314,11 +321,13 @@ try {
   const offers = await js(`[...$("jobs").children].map(a => [...a.querySelectorAll("button")].map(b => b.textContent))`);
   jobList.forEach((job, n) => assert.deepEqual(offers[n], [
     ...({downloading:["Pause"], paused:["Resume"], failed:["Retry"]}[job.state] ?? []),
-    ...(cancellable.includes(job.state) || (held(job) && !job.review_reason) ? ["Cancel"] : []),
-    ...(held(job) && job.review_reason ? ["Inspect"] : []),
+    ...(cancellable.includes(job.state) || setAside(job) ? ["Cancel"] : []),
+    ...(held(job) && !setAside(job) ? ["Inspect"] : []),
     ...(job.state === "pending-selection" ? ["Choose file"] : [])], `${job.id} ${job.state}`));
-  for (const state of ["resolving", "link-expired", "review"]) {
-    const n = jobList.findIndex(job => job.state === state && !job.review_reason);
+  assert.deepEqual(["D1", "P1"].map(id => offers[jobList.findIndex(job => job.id === id)]), [["Cancel"], ["Inspect"]]);
+  assert.ok((await cardText("D1")).includes("set aside before its files could be checked"));
+  for (const [state, reason] of [["resolving"], ["link-expired"], ["review"], ["review", "dispatch-refused"]]) {
+    const n = jobList.findIndex(job => job.state === state && job.review_reason === reason);
     const before = requests.length;
     await js(`window.confirm = () => true; $("notice").textContent = "";
       [...$("jobs").children[${n}].querySelectorAll("button")].find(b => b.textContent === "Cancel").click()`);
@@ -380,8 +389,11 @@ try {
   // A refusal the server names gets its sentence and keeps its code; an unknown code falls back to the status.
   for (const [status, message, reply = {}] of [[409,"Already queued"],[422,"Unsupported input"],
       [429, "The queue is full. Wait for some downloads to finish. (queue-full)", {error:"queue-full"}],
-      [422, "This is a Stremio addon link, not a file. Use Copy video download link in Stremio. (addon)",
+      [422, "This is a streaming add-on or playback link, not a file. In Stremio, use Copy video download link. (addon)",
         {error:"unsupported", reason:"addon"}],
+      [422, "TorBox items are not accepted on this inbox. Use a direct file link. (provider-disabled)",
+        {error:"unsupported", reason:"provider-disabled"}],
+      [418, "The inbox refused this request. Refresh and try again. (denied)", {error:"denied"}],
       [422, "Unsupported input. Check the source or title. (mystery-code)", {error:"unsupported", reason:"mystery-code"}],
       [403, "This action is restricted. (constructor)", {error:"constructor"}],
       [201,"Queued."]]) {

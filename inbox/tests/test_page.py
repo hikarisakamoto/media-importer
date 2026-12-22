@@ -11,8 +11,10 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from media_inbox import db, health, inventory, server
+from media_inbox.organise import Organiser
 
 PACKAGE = Path(db.__file__).resolve().parent
 PAGE = (PACKAGE / "inbox.js").read_text(encoding="utf-8")
@@ -27,9 +29,12 @@ GENERIC = {"bad-request", "unauthorized", "forbidden", "not-found", "invalid-sta
 # server leaves in that state: "verifying" always, "waiting-library" because organising wrote the job's
 # library plan (rows in `files` with a final path) before it had to wait.
 REFUSED = {"cancel": {"verifying", "waiting-library"}}
-# Review and quarantine: refused while the job is held for the owner's check (the organiser sets a reason
-# and a snapshot together), accepted when the job was set aside without either. The page offers Cancel
-# only to the second kind, which it tells by the missing reason.
+# Review and quarantine: refused while the job is held for the owner's check (it has a snapshot of its
+# files: the organiser sets one with every reason it gives, and organising keeps it, so `duplicate`,
+# `alternate-version` and `placement-failed` are held too), accepted when the job was set aside without
+# one: with no reason (engine, provider, cancel?keep=1) or with a code passed to Queue.review_dispatch.
+# The page cannot see the snapshot: it offers Cancel to a review with no reason or a reason in its
+# SET_ASIDE list, and Inspect to the others.
 UNCHECKED = {"cancel": {"review", "quarantine"}}
 
 
@@ -82,6 +87,30 @@ def strings(node):
     return {text(n) for n in ast.walk(node) if text(n)}
 
 
+def coded_methods():
+    """Queue methods that store a code their caller passes: {name: position of `code` after self}."""
+    found = {}
+    for node in ast.walk(source("db")):
+        if isinstance(node, ast.FunctionDef):
+            names = [arg.arg for arg in node.args.args][1:]
+            if "code" in names:
+                found[node.name] = names.index("code")
+    return found
+
+
+def passed(methods):
+    """String constants passed as the `code` of one of `methods` anywhere in the package."""
+    codes = set()
+    for path in sorted(PACKAGE.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in methods):
+                at = methods[node.func.attr]
+                args = [*node.args[at:at + 1], *(kw.value for kw in node.keywords if kw.arg == "code")]
+                codes |= {text(arg) for arg in args if text(arg)}
+    return codes
+
+
 def job_codes():
     """Every fixed code the server stores on a job as `last_error_code` or `review_reason`."""
     codes = set(inventory.REVIEW | inventory.QUARANTINE)
@@ -90,6 +119,8 @@ def job_codes():
     # reject_source() stores only the codes of its allow-list.
     allowed = [node for node in ast.walk(function(queue, "reject_source")) if isinstance(node, ast.Set)]
     codes |= set().union(*(strings(node) for node in allowed))
+    # Codes passed as plain arguments, such as review_dispatch(jid, "dispatch-refused").
+    codes |= passed(coded_methods())
     for name in ("organise", "imports"):
         codes |= keywords(source(name), {"review_reason"})
     organise = source("organise")
@@ -115,13 +146,13 @@ def reply_codes():
             if isinstance(node, ast.Dict):
                 for key, value in zip(node.keys, node.values):
                     if key is not None and text(key) in {"error", "reason"}:
-                        if isinstance(value, ast.Subscript) and isinstance(value.value, ast.Dict):
-                            value = value.value  # {400: "bad-request", ...}[status]
-                        codes |= {text(value)} if text(value) else {
-                            text(v) for v in getattr(value, "values", []) if text(v)}
+                        # A literal, a {status: code}[status] lookup or DENIALS.get(status, "denied").
+                        codes |= strings(value)
             elif isinstance(node, ast.Constant) and isinstance(node.value, bytes):
                 # A reply written out as bytes, such as the listener's busy answer.
                 codes |= {code.decode() for code in re.findall(rb'"(?:error|reason)"\s*:\s*"([a-z-]+)"', node.value)}
+    # Codes held in the server's own tables, and those passed to Refused.
+    codes |= set(server.REFUSALS) | set(server.DENIALS.values()) | called(source("server"), {"Refused"})
     codes |= called(source("db"), {"Capacity"})
     for name in ("direct", "torbox", "torbox_http"):
         codes |= called(source(name), {"Rejected"})
@@ -132,7 +163,8 @@ def reply_codes():
 
 def offered(controls, action, state, reason):
     """The page's rule, as inbox.js `allowed()` states it."""
-    return state in controls[action] or (action == "cancel" and state in UNCHECKED["cancel"] and not reason)
+    set_aside = not reason or reason in table("SET_ASIDE")
+    return state in controls[action] or (action == "cancel" and state in UNCHECKED["cancel"] and set_aside)
 
 
 class PageTables(unittest.TestCase):
@@ -152,21 +184,30 @@ class PageTables(unittest.TestCase):
 
     def test_controls_match_what_the_server_accepts(self):
         controls = {action: set(states) for action, states in table("CONTROLS").items()}
-        # Each state as the server leaves a job in it; review and quarantine both ways.
+        # Each state as the server leaves a job in it. Review and quarantine: set aside with no reason,
+        # held with a snapshot (as the organiser and a failed placement leave it), and every code
+        # review_dispatch() gives, made by calling it.
+        dispatched = passed({"review_dispatch": coded_methods()["review_dispatch"]})
         cases = [(state, None) for state in sorted(db.STATES) if state not in {"review", "quarantine"}]
         cases += [(state, reason) for state in ("review", "quarantine") for reason in (None, "title")]
+        cases += [("review", "placement-failed")] + [("review", code) for code in sorted(dispatched)]
         with tempfile.TemporaryDirectory() as folder:
             queue = db.Queue(Path(folder) / "inbox.sqlite")
             for n, (state, reason) in enumerate(cases):
                 for action in controls:
                     job = queue.submit(f"example-{n}-{action}", submitter="test")
                     with queue._write() as conn:
-                        conn.execute("UPDATE jobs SET state=?, review_reason=?, review_snapshot=? WHERE id=?",
-                                     (state, reason, reason and "0" * 64, job))
+                        if reason in dispatched:
+                            conn.execute("UPDATE jobs SET state='resolving' WHERE id=?", (job,))
+                        else:
+                            conn.execute("UPDATE jobs SET state=?, review_reason=?, review_snapshot=? WHERE id=?",
+                                         (state, reason, reason and "0" * 64, job))
                         if state == "waiting-library":
                             conn.execute("INSERT INTO files(job_id,path_in_job,final_path,role,size,state) "
                                          "VALUES(?,'media.mkv','Example (2001)/Example (2001).mkv','video',1,'planned')",
                                          (job,))
+                    if reason in dispatched:
+                        self.assertTrue(queue.review_dispatch(job, reason))
                     try:
                         queue.request_control(job, action)
                         accepted = True
@@ -176,6 +217,25 @@ class PageTables(unittest.TestCase):
                         self.assertEqual(offered(controls, action, state, reason), accepted)
                     with queue._write() as conn:  # only one job may be organising at a time
                         conn.execute("UPDATE jobs SET state='cancelled', control=NULL WHERE id=?", (job,))
+
+    def test_set_aside_reviews_are_the_ones_without_a_snapshot(self):
+        dispatched = passed({"review_dispatch": coded_methods()["review_dispatch"]})
+        self.assertIn("dispatch-refused", dispatched)  # the scan itself still finds the call
+        self.assertEqual(set(table("SET_ASIDE")), dispatched)
+        with tempfile.TemporaryDirectory() as folder:
+            queue = db.Queue(Path(folder) / "inbox.sqlite")
+            organiser = Organiser(SimpleNamespace(queue=queue, storage=SimpleNamespace(root=Path(folder))))
+            for code in sorted(dispatched):
+                with self.subTest(code=code):
+                    job = queue.submit(f"example-{code}", submitter="test")
+                    queue.transition(job, "resolving")
+                    self.assertTrue(queue.review_dispatch(job, code))
+                    row = queue.get(job)
+                    self.assertEqual((row["state"], row["review_reason"], row["review_snapshot"]),
+                                     ("review", code, None))
+                    with self.assertRaises(db.Conflict):  # Inspect: POST /jobs/<id>/inspect answers 409
+                        organiser.held(job)
+                    queue.request_control(job, "cancel")
 
     def test_every_state_has_a_label(self):
         states = table("STATES")
@@ -189,7 +249,8 @@ class PageTables(unittest.TestCase):
         reasons, codes = table("REASONS"), job_codes()
         self.assertGreater(len(codes), 50)  # the scan itself still finds the codes
         self.assertTrue({"retry-exhausted", "no-video", "head", "pack", "duplicate", "placement-held",
-                         "provider-key-exposed", "confirmation-required"} <= codes)
+                         "provider-key-exposed", "confirmation-required", "dispatch-refused",
+                         "placement-failed"} <= codes)
         self.assertEqual(sorted(codes - set(reasons)), [])
         self.assertEqual(sorted(set(reasons) - codes), [])
         for code, sentence in reasons.items():
@@ -198,7 +259,8 @@ class PageTables(unittest.TestCase):
 
     def test_every_named_refusal_has_a_sentence(self):
         refusals, codes = table("REFUSALS"), reply_codes()
-        self.assertTrue({"invalid-input", "rate-limit", "addon", "unsupported-source", "busy"} <= codes)
+        self.assertTrue({"invalid-input", "rate-limit", "addon", "unsupported-source", "busy", "body-too-large",
+                         "denied", "provider-disabled"} <= codes)
         self.assertEqual(sorted(codes - set(refusals) - GENERIC), [])
         self.assertEqual(sorted(set(refusals) & GENERIC), [])
         self.assertEqual(sorted(set(refusals) - codes), [])

@@ -120,3 +120,7 @@ There are no released images yet.
   (other brackets become parentheses, a colon ` -`, other symbols spaces) and cut at a word boundary,
   instead of being replaced by `Watch Later` and eight characters of the job id; that name is now used
   only when nothing usable is left.
+- The page has words for the new codes: `dispatch-refused` and `placement-failed` on a job,
+  `provider-disabled` and `denied` in a reply. A review set aside as `dispatch-refused` offers Cancel, the
+  one control the server accepts for it, instead of Inspect, which it refuses. The page's sentences for
+  refused links now agree with the table in `docs/interface.md`.
