@@ -102,7 +102,7 @@ methods, each of which checks the job's current state itself:
 | `pending-selection` to `resolving` | `torbox.TorBox.select` | the owner chose a file of a provider item |
 | `verifying`, `review`, `quarantine` to `review` or `quarantine` | `organise.Organiser` | after the inventory and validation of a finished download |
 | `review` to `organising`, or back to `review` | `imports.Imports.confirm` | the owner confirmed the plan, or it collides with an existing file |
-| `organising` to `imported`, `review` or `waiting-library` | `imports.Imports.run` | placement finished, met another version, or could not proceed |
+| `organising` to `imported`, `review` or `waiting-library` | `imports.Imports.run` | placement finished, met another version (`alternate-version`), or could not proceed and waits ten minutes (`placement-held`); the sixth try since the owner's confirmation that ends in a conflict with nothing placed drops the plan and returns to review (`placement-failed`), while a storage fault keeps retrying |
 | `review` or `quarantine` to `cancelled` | `organise.Organiser.held` | the owner discarded the last held file |
 
 A control (pause, resume, retry, cancel, keep) is first stored in the job's `control` column and then

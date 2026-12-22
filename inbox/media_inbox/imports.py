@@ -68,6 +68,30 @@ def _duplicate(db, jid, files):
     return None
 
 
+# Placement tries since the owner's confirmation, ten minutes apart. When the last of them ends in a
+# conflict with nothing placed, the job goes back to review. A storage fault (OSError) counts as a try
+# but never ends the retries: they go on for as long as the fault lasts.
+PLACEMENT_TRIES = 6
+
+
+def _untouched(db, jid):
+    """True when no file of the job was linked, or recorded as about to be, in the library."""
+    return not db.execute("""SELECT 1 FROM files WHERE job_id=?
+        AND (state != 'planned' OR published_inode IS NOT NULL)""", (jid,)).fetchone()
+
+
+def _bounces(db, jid):
+    """Failed placement tries since the owner's last confirmation, from the job's durable history.
+
+    No column counts them: `attempts` holds the download's count, which the API shows. Every failed
+    try is one move from organising to waiting-library in `events`, so the count survives a restart.
+    """
+    return db.execute("""SELECT count(*) FROM events WHERE job_id=? AND from_state='organising'
+        AND to_state='waiting-library' AND seq > coalesce((SELECT max(seq) FROM events
+            WHERE job_id=? AND from_state='review' AND to_state='organising'), 0)""",
+                      (jid, jid)).fetchone()[0]
+
+
 class _Waiting(Exception):
     pass
 
@@ -163,6 +187,12 @@ class Imports:
                         "SELECT 1 FROM files WHERE job_id=? AND state='placed'", (jid,)).fetchone():
                     db.execute("DELETE FROM files WHERE job_id=?", (jid,))
                     self.queue._move(db, job, "review", review_reason="alternate-version")
+                elif (isinstance(exc, Conflict) and _untouched(db, jid)
+                        and _bounces(db, jid) + 1 >= PLACEMENT_TRIES):
+                    # A conflict that keeps coming back with nothing placed needs a person. Without
+                    # its journal the job is an ordinary review again: fixed, confirmed or discarded.
+                    db.execute("DELETE FROM files WHERE job_id=?", (jid,))
+                    self.queue._move(db, job, "review", review_reason="placement-failed")
                 else:
                     self.queue._move(db, job, "waiting-library", review_reason="placement-held",
                                      next_attempt_at=self.queue.clock() + 600)

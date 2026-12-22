@@ -92,3 +92,9 @@ There are no released images yet.
   `media-inbox: job <id> needs review (dispatch-refused)` is logged, and the pass goes on. The direct
   and provider passes now run independently, so an engine, disk or database fault in one does not skip
   the other.
+- A placement that keeps failing with a conflict, such as a file that changed after the owner confirmed
+  it, no longer bounces between `organising` and `waiting-library` for ever. When the sixth try since the
+  confirmation ends that way with nothing placed, the plan is dropped and the job returns to `review` with
+  the reason `placement-failed`, where it can be fixed, confirmed again or discarded. Storage faults
+  still retry for as long as they last. The tries are counted from the job's events; nothing new is
+  stored.

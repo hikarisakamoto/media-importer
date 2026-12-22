@@ -111,7 +111,13 @@ confirmation is carried out only if a new scan gives the same snapshot.
 **Example.** A file of a job in review is replaced before the owner's title is carried out: the job stays
 in `review` with the reason `changed` and nothing is placed.
 
-**Test.** `inbox/tests/test_organise.py` (`test_changed_review_needs_new_confirmation`).
+A file that changes after the confirmation is refused by the placement itself ("source changed"). The job
+waits and tries again every ten minutes; when the sixth try since the confirmation still ends that way
+with nothing placed, the plan is dropped and the job returns to `review` as `placement-failed`, where the
+owner can fix, confirm or discard it.
+
+**Test.** `inbox/tests/test_organise.py` (`test_changed_review_needs_new_confirmation`) and
+`inbox/tests/test_imports.py` (`test_a_source_that_changed_ends_in_review_and_can_be_discarded`).
 
 ## 8. `rpc.BOUND` is one more than the engine's `max-download-result`
 
