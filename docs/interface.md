@@ -275,8 +275,9 @@ Any signed-in caller, no body. `cancel?keep=1` cancels the transfer but keeps th
 the job to `review`. The request is stored first and carried out by the engine poll. Reply
 `202 {"id":"…","control":"<action>"}`; `409` when the action does not apply to the job's state or a
 different control is pending. The same action sent again while it is still pending is answered `202` and
-stores nothing new, so a client may safely repeat a request whose reply it did not get. The reply can be `503` even though the request was stored, when the immediate engine
-check fails; the action still happens on a later poll.
+stores nothing new, so a client may safely repeat a request whose reply it did not get. Once the request
+is stored the reply is `202`, even when the immediate engine check fails; the action then happens on a
+later poll.
 
 ```sh
 curl -s -X POST https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/pause \

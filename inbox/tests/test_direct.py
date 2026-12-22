@@ -24,6 +24,7 @@ from media_inbox.aria2 import Driver
 from media_inbox.db import Conflict, Queue
 from media_inbox.direct import Direct, Held, Probe, Rejected, Retry, check, request, retry_after
 from media_inbox.inputs import Inputs
+from media_inbox.rpc import RpcError, Unguarded
 from media_inbox.security import Destination, DestinationError, Vetted
 
 NOW = 1_800_000_000.0
@@ -808,6 +809,36 @@ class Isolation(Case):
             self.direct.tick()
         self.assertEqual((self.row(bad)["state"], self.row(bad)["review_reason"]), ("review", "dispatch-refused"))
         self.assertEqual(self.outcome(good), ("downloading", None))
+
+    def test_an_engine_without_the_guard_holds_every_job_and_refuses_none(self):
+        first = self.submit("https://files.example.org/first.mkv")
+        second = self.submit("https://files.example.org/second.mkv")
+        self.rpc.ensure_guard.side_effect = Unguarded
+        with contextlib.redirect_stderr(io.StringIO()):
+            for _ in range(3):
+                self.direct.tick()
+        # The gate is closed before any probe: nothing is asked of the source or the engine.
+        self.assertEqual((self.origin.calls, self.sent), ([], []))
+        self.assertEqual([self.outcome(first), self.outcome(second)], [("queued", None)] * 2)
+
+        # The guard is lost after the probes, under the dispatch: the pass ends as for an engine outage.
+        def lost(*_, **__):
+            if any(method == "GET" for method, *_ in self.origin.calls):
+                raise Unguarded
+
+        self.rpc.ensure_guard.side_effect = lost
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(RpcError):
+            self.direct.tick()
+        self.assertTrue(self.origin.calls)
+        self.assertEqual(self.sent, [])
+        for job in (first, second):
+            row = self.row(job)
+            self.assertIn(row["state"], {"queued", "resolving"})
+            self.assertEqual((row["review_reason"], row["attempts"]), (None, 0))
+
+        self.rpc.ensure_guard.side_effect = None    # the right engine again: both go out
+        self.direct.tick()
+        self.assertEqual([self.outcome(first), self.outcome(second)], [("downloading", None)] * 2)
 
     def test_a_gate_closing_under_the_dispatch_holds_the_pass(self):
         first = self.submit("https://files.example.org/first.mkv")

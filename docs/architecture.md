@@ -98,7 +98,7 @@ methods, each of which checks the job's current state itself:
 | `downloading` to `paused` and back | `pause`, `resume` controls | a person asked, or the engine reports the transfer paused |
 | `failed` to `queued` | `retry` control | a person asked |
 | `downloading`, `paused`, `link-expired` or `failed` to `review` | `keep` control | cancel while keeping the partial file |
-| any state of the map except `organising` to `cancelled` | `cancel` control | a person asked |
+| any state of the map except `organising` to `cancelled` | `cancel` control | a person asked; refused while the job is `verifying`, is held for the owner's check (a review or quarantine with a snapshot), or has a library plan (`waiting-library`) |
 | `pending-selection` to `resolving` | `torbox.TorBox.select` | the owner chose a file of a provider item |
 | `verifying`, `review`, `quarantine` to `review` or `quarantine` | `organise.Organiser` | after the inventory and validation of a finished download |
 | `review` to `organising`, or back to `review` | `imports.Imports.confirm` | the owner confirmed the plan, or it collides with an existing file |
@@ -121,7 +121,9 @@ written to the `events` table (job, time, from, to), and the API shows the last 
 3. **Reserve and dispatch.** Inside one transaction the staging budget admits the size and the job
    stores a dispatch intent (a random key that is also the engine's transfer id). Then the engine gets one
    `addUri` with the URL, the folder `/downloads/<job id>`, the file name `media.<extension>`,
-   `expected-size` and, when known, `expected-etag`.
+   `expected-size` and, when known, `expected-etag`. The download is added paused and started only after
+   the engine shows those values for it. None of this happens unless the engine has proven that it
+   enforces them ([contracts/engine-options.md](contracts/engine-options.md)); until then jobs wait.
 4. **Download.** The engine writes into the job's folder. The poll records progress. A finished transfer
    moves to `verifying` only if the engine's lengths, the file's size and the absence of the `.aria2`
    control file all agree.
