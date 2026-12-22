@@ -28,4 +28,4 @@ Out of scope:
   gateway or running without the egress filter;
 - denial of service that needs access to the trusted gateway itself.
 
-Only the latest commit on the default branch is supported. There are no releases yet.
+Only the latest commit on the default branch is supported. The only release so far is the candidate `v0.1.0-rc.1`.
