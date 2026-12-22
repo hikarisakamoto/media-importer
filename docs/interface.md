@@ -279,6 +279,13 @@ stores nothing new, so a client may safely repeat a request whose reply it did n
 is stored the reply is `202`, even when the immediate engine check fails; the action then happens on a
 later poll.
 
+A download the inbox paused itself because a gate closed (the egress proof lapsed or the staging storage
+stopped being healthy) is shown as `paused` with `last_error_code` `paused-by-inbox`. The inbox resumes it
+by itself once the gates are open again. On such a job `pause` is accepted too: the job stays paused and
+the inbox no longer resumes it. `resume`, `cancel` and `cancel?keep=1` work as on any paused job, and
+`409` is never the answer because of the inbox's own pending resume. A job a person paused is never
+resumed by the inbox.
+
 ```sh
 curl -s -X POST https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/pause \
   -H "Authorization: Bearer $TOKEN"

@@ -47,7 +47,7 @@ first. Inside that process:
 |---|---|---|
 | Listener | Accepts connections on port 8080. Only the gateway's address and `127.0.0.1` are served; any other peer is closed before a byte is read. | always |
 | Request threads | One per request: at most 8 from the gateway and 2 from `127.0.0.1` at once. One more gets `503 busy` without being read. | per request |
-| Engine poll | Reads every download the engine knows (`Driver.poll`), records progress, applies pause, resume, cancel and keep, and notices finished or failed transfers. | every second, with a five-second minimum between engine reads unless a control is waiting |
+| Engine poll | Reads every download the engine knows (`Driver.poll`), records progress, applies pause, resume, cancel and keep, pauses transfers while a gate is closed and resumes the ones it paused that way, and notices finished or failed transfers. | every second, with a five-second minimum between engine reads unless a control is waiting |
 | Processing | In order: the organiser (one finished or reviewed job per pass), the engine limits (sent again after an engine restart), the direct-link adapter, then the provider adapter. The two adapters run independently: an expected error in one does not skip the other. | every 5 seconds |
 | Backup | Copies the database once per daily slot. | every 30 seconds |
 | Health | Runs the six readiness checks, each in its own short-lived thread, and writes marker files. | every 30 seconds |
@@ -96,6 +96,7 @@ methods, each of which checks the job's current state itself:
 | `downloading` to `link-expired` | `Queue.recheck_direct` | a direct download failed in a way that needs a fresh probe |
 | `organising` to `waiting-library` | `Queue.wait_library` | the library gate is closed; tried again after ten minutes |
 | `downloading` to `paused` and back | `pause`, `resume` controls | a person asked, or the engine reports the transfer paused |
+| `downloading` to `paused` | `Queue.hold` | the engine poll paused the transfer itself because a gate closed; the job keeps a resume of the inbox's own pending and the code `paused-by-inbox` (below) |
 | `failed` to `queued` | `retry` control | a person asked |
 | `downloading`, `paused`, `link-expired` or `failed` to `review` | `keep` control | cancel while keeping the partial file |
 | any state of the map except `organising` to `cancelled` | `cancel` control | a person asked; refused while the job is `verifying`, is held for the owner's check (a review or quarantine with a snapshot), or has a library plan (`waiting-library`) |
@@ -108,6 +109,18 @@ methods, each of which checks the job's current state itself:
 A control (pause, resume, retry, cancel, keep) is first stored in the job's `control` column and then
 carried out by the engine poll, which proves the engine state before the job moves. Every move is also
 written to the `events` table (job, time, from, to), and the API shows the last 100 events of a job.
+
+When the egress proof lapses or the staging storage stops being healthy, the engine poll pauses every
+active transfer. When the engine then shows a transfer paused, and its lengths are still the reserved
+ones, the poll records the job with `Queue.hold`: it is `paused`, its `control` is `resume` and its
+`last_error_code` is `paused-by-inbox`. That resume is carried out like a person's, by the same code,
+once the egress gate and the storage are open and the engine is ready for new work (it proves the
+reservation guard and holds no transfer that no job owns, as `Driver.gate` asks). It removes the paused
+transfer, and the job moves to `downloading`, then `link-expired`, and is resolved and sent again. A
+person's control on such a job replaces the inbox's resume: Pause keeps the job paused as theirs;
+Resume, Cancel and keep then work as on any paused job. A job paused any other way, including every job
+already `paused` in an existing database, is resumed only by a person. The code goes when the job
+leaves `paused`.
 
 ## The import pipeline
 
