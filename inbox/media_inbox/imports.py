@@ -42,7 +42,7 @@ def _duplicate(db, jid, files):
     targets, videos = set(), set()
     for f in files:
         extensions = SUBTITLE if f.role == "subtitle" else VIDEO
-        if (f.role not in {"video", "subtitle", "extra"} or f.size <= 0
+        if (f.role not in {"video", "subtitle"} or f.size <= 0
                 or any(not p or p != sanitise(p) for p in (f.source + "/" + f.target).split("/"))
                 or PurePosixPath(f.target).suffix.lower() not in extensions
                 or PurePosixPath(f.source).suffix.lower() != PurePosixPath(f.target).suffix.lower()):
