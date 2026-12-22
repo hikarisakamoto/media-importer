@@ -1,4 +1,115 @@
 "use strict";
+// The words a person sees for the codes the inbox sends. Each table is written as plain JSON so that
+// inbox/tests/test_page.py can read it and compare it with the server's own lists. A code missing
+// here is shown as it is.
+// Job states: [short label, what the person can do or expect, or ""].
+const STATES = {
+  "queued": ["Waiting to start", "It starts when a download slot is free."],
+  "resolving": ["Getting the file", ""],
+  "pending-selection": ["Choose a file", "The torrent has several files. The owner picks the one to download."],
+  "pending-provider": ["Waiting for TorBox", "TorBox is still preparing the file. Nothing to do."],
+  "waiting-space": ["Waiting for disk space", "It starts when there is enough free space. Ask the owner if it stays here."],
+  "downloading": ["Downloading", ""],
+  "paused": ["Paused", "Press Resume to continue."],
+  "link-expired": ["Link stopped working", "The inbox asks for a fresh link. If it stays here, cancel it and add the link again."],
+  "verifying": ["Checking the file", ""],
+  "organising": ["Adding to the library", ""],
+  "waiting-library": ["Waiting for the library", "The library is busy or full. The inbox tries again in 10 minutes."],
+  "review": ["Needs a check", "The owner must check it before it is added to the library."],
+  "quarantine": ["Held for safety", "The download holds something unsafe. The owner must check it."],
+  "failed": ["Failed", "Retry to try again, or cancel it."],
+  "cancelled": ["Cancelled", ""],
+  "imported": ["In the library", ""]
+};
+// Why a job failed or waits for a check (last_error_code and review_reason): one sentence each.
+const REASONS = {
+  "retry-exhausted": "Eight attempts failed. Retry later, or check the link.",
+  "recheck-source": "The download stopped. The inbox is checking the link again.",
+  "link-expired-resubmit": "The link has expired. Cancel this and add a fresh link.",
+  "object-missing": "The file is no longer there. Check the link or the TorBox item.",
+  "source-unavailable": "The source is not available. Try again later.",
+  "invalid-response": "The source answered in a way the inbox does not accept. Try again later or use another link.",
+  "unsafe-source": "The link leads somewhere the inbox does not download from. Use another link.",
+  "provider-denied": "TorBox refused the request. Ask the owner to check the TorBox account.",
+  "provider-key-exposed": "TorBox sent a link that showed the account key, so it was not used. Ask the owner.",
+  "provider-unavailable": "TorBox could not be reached. Try again later.",
+  "archive": "The download is an archive. The inbox does not unpack archives.",
+  "unknown": "The download holds a file of a type the inbox does not know.",
+  "name": "A file name is not allowed.",
+  "unmatched": "A subtitle does not match any video.",
+  "limit": "The download has too many files or folders.",
+  "empty": "The download is empty.",
+  "no-video": "No supported video was found.",
+  "unreadable": "A file could not be read.",
+  "executable": "The download holds a program. It was held for safety.",
+  "shortcut": "The download holds a shortcut. It was held for safety.",
+  "spoof": "A file name pretends to be another type. It was held for safety.",
+  "symlink": "The download holds a link to another place. It was held for safety.",
+  "special": "The download holds a file that is not a normal file. It was held for safety.",
+  "hardlink": "A file is shared with another place. It was held for safety.",
+  "race": "Files changed while they were checked. It was held for safety.",
+  "mount": "The download crosses into another disk. It was held for safety.",
+  "unsupported": "The download holds files the inbox cannot add to the library.",
+  "size": "The size is not what the source said.",
+  "changed": "The files changed since the last check. Check them again.",
+  "title": "The title could not be read from the file name. The owner can enter it.",
+  "confirmation-required": "The owner must confirm the suggested names.",
+  "container": "The video format does not match its file name.",
+  "probe": "The video could not be checked.",
+  "stream": "No video picture was found in the file.",
+  "duration": "The video length could not be read.",
+  "head": "The start of the video is damaged or missing.",
+  "tail": "The end of the video is damaged or missing.",
+  "sample": "This looks like a short sample, not the full video.",
+  "timeout": "Checking the video took too long.",
+  "unverified-size": "The size could not be confirmed.",
+  "unsafe": "A file name is not safe to use.",
+  "extra": "The download holds samples or extras the inbox cannot name.",
+  "conflicting-years": "The file names show different years.",
+  "ambiguous": "The name could mean more than one title or edition.",
+  "numbering": "The season or episode number is unclear.",
+  "parse": "The file name could not be read.",
+  "pack": "This looks like several titles or episodes together.",
+  "sidecar": "A subtitle cannot be matched to its video.",
+  "length": "A name would be too long.",
+  "collision": "Two files would get the same name.",
+  "duplicate": "This video is already in the library.",
+  "alternate-version": "Another version of this title is already in the library.",
+  "placement-held": "Adding to the library is on hold. The inbox tries again in 10 minutes."
+};
+// Refusals the server names in a reply ("reason", else "error"). Plain status words cover the rest.
+const REFUSALS = {
+  "invalid-input": "The link or IDs were not accepted. Check them and try again.",
+  "unsupported-source": "This kind of link is not supported. Use a direct file link or TorBox IDs.",
+  "invalid-selection": "The item or file ID is not valid.",
+  "characters": "The link has spaces or characters a link cannot have. Copy it again.",
+  "host": "The link's host name is not valid. Check the link.",
+  "port": "The link uses a port the inbox does not allow.",
+  "scheme": "Only https links are accepted.",
+  "credentials": "Links with a user name or password are not accepted.",
+  "addon": "This is a Stremio addon link, not a file. Use Copy video download link in Stremio.",
+  "address": "The link points to a private address. Use a public link.",
+  "dns": "The link's host name could not be found. Check the link.",
+  "redirect": "The link redirects somewhere the inbox does not follow.",
+  "redirects": "The link redirects too many times.",
+  "downgrade": "The link redirects from https to plain http, which the inbox does not follow.",
+  "rate-limit": "Too many links added in the last hour. Try again later.",
+  "queue-full": "The queue is full. Wait for some downloads to finish.",
+  "provider-backoff": "TorBox asked the inbox to wait. Try again in a few minutes.",
+  "busy": "The inbox is busy. Try again in a moment.",
+  "body-too-large": "Too much was sent at once. Paste only the link.",
+  "link-expired-resubmit": "The link has expired. Cancel this and add a fresh link.",
+  "object-missing": "The file is no longer there. Check the link or the TorBox item.",
+  "invalid-response": "The source answered in a way the inbox does not accept. Try again later or use another link.",
+  "unsafe-source": "The link leads somewhere the inbox does not download from. Use another link.",
+  "provider-denied": "TorBox refused the request. Ask the owner to check the TorBox account.",
+  "provider-key-exposed": "TorBox sent a link that showed the account key, so it was not used. Ask the owner.",
+  "provider-unavailable": "TorBox could not be reached. Try again later."
+};
+// Only the table's own entries: a code such as "constructor" must not reach Object.prototype.
+const entry = (table, code) => typeof code === "string" && Object.prototype.hasOwnProperty.call(table, code) ?
+  table[code] : undefined;
+const stateLabel = state => (entry(STATES, state) || [state])[0];
 const $ = id => document.getElementById(id);
 let owner = false, generation = 0, tab = "queue", paused = false;
 const tell = message => { $("notice").textContent = message; };
@@ -57,15 +168,19 @@ async function api(path, body, method = body === undefined ? "GET" : "POST") {
   if (stamp !== generation) throw new DOMException("Expired", "AbortError");
   if (response.status === 401) reset();
   if (!response.ok && !(path === "healthz" && data.reasons)) {
-    throw new Failure(({400:"Check the fields and try again.", 401:"Please sign in again.",
+    // A named refusal gets its own sentence; the code stays in the notice so a person can quote it.
+    const code = typeof data.reason === "string" ? data.reason : typeof data.error === "string" ? data.error : "";
+    const named = entry(REFUSALS, data.reason) || entry(REFUSALS, data.error);
+    throw new Failure((named || ({400:"Check the fields and try again.", 401:"Please sign in again.",
       403:"This action is restricted.", 404:"No longer available.",
       409:path.startsWith("cleanup/") ? "Removal blocked. Check playback and select the file again." :
         data.duplicate_of ? "Already queued." : "State changed or name already used. Refresh.",
       422:"Unsupported input. Check the source or title.", 429:"Too many requests. Try later."
-    })[response.status] || "Service unavailable. Refresh before retrying.");
+    })[response.status] || "Service unavailable. Refresh before retrying.") + (code ? ` (${code})` : ""));
   }
   return data;
 }
+for (const option of $("filter").options) if (option.value) option.textContent = stateLabel(option.value);
 let sourceVersion = 0, catalogue = false, matching = false;
 $("paste").oninput = () => { sourceVersion++; };
 function source() {
@@ -178,7 +293,7 @@ async function changed(path, data = null) {
 }
 function correction(parent, path, job) {
   if (job.review_reason === "no-video") {
-    node(parent, "p", "No supported video was found. A title won’t fix this. Try a direct link ending in .mp4 or .mkv, or select the video file in TorBox. You can delete the staged file here.");
+    node(parent, "p", "A title won’t fix this. Try a direct link ending in .mp4 or .mkv, or select the video file in TorBox. You can delete the staged file here.");
     return;
   }
   const form = node(parent, "form");
@@ -209,7 +324,8 @@ async function inspect(job) {
   const path = `jobs/${job.id}/`, panel = $("detail");
   const {items} = await api(path+"inspect", null);
   panel.replaceChildren();
-  node(panel, "h2", job.review_reason || job.state);
+  node(panel, "h2", stateLabel(job.state));
+  explain(panel, job);
   for (const item of items) {
     node(panel, "p", `${item.name} · ${item.role} · ${size(item.size)}`);
     if (item.confirm) button(panel, "Delete staged file", () => {
@@ -233,10 +349,17 @@ async function choose(job) {
   }
   $("modal").showModal();
 }
+// What happened in plain words, with the codes kept as small text a person can quote.
+function explain(parent, job) {
+  const help = (entry(STATES, job.state) || ["", ""])[1];
+  if (help) node(parent, "p", help);
+  const code = job.review_reason || job.last_error_code;
+  if (code) node(parent, "p", entry(REASONS, code) || code).title = code;
+  node(parent, "small", [job.id, job.state, code].filter(Boolean).join(" · "));
+}
 function card(job) {
   const box = node($("jobs"), "article");
-  node(box, "h3", `${job.category_hint || "auto"} · ${job.provider} · ${job.state}`);
-  node(box, "small", job.id);
+  node(box, "h3", `${job.category_hint || "auto"} · ${job.provider} · ${stateLabel(job.state)}`);
   if (job.expected_size) {
     const progress = node(box, "progress");
     progress.max = job.expected_size;
@@ -244,12 +367,12 @@ function card(job) {
     progress.value = done || 0;
     node(box, "p", `${size(done)} of ${size(job.expected_size)}`);
   }
-  if (job.review_reason || job.last_error_code) node(box, "p", job.review_reason || job.last_error_code);
+  explain(box, job);
   if (job.next_attempt_at) node(box, "p", `Next attempt: ${new Date(job.next_attempt_at*1000).toLocaleString()}`);
   const actions = node(box, "div");
   actions.className = "actions";
   const action = {downloading:"pause",paused:"resume",failed:"retry"}[job.state];
-  if (action) button(actions, action, () => changed(`jobs/${job.id}/${action}`));
+  if (action) button(actions, action[0].toUpperCase() + action.slice(1), () => changed(`jobs/${job.id}/${action}`));
   if (["queued","downloading","paused","failed","waiting-space","pending-provider","pending-selection"].includes(job.state))
     button(actions, "Cancel", () => {
       if (confirm("Cancel job and remove its partial download?")) return changed(`jobs/${job.id}/cancel`);

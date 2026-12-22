@@ -70,3 +70,8 @@ There are no released images yet.
 
 - The page shows sizes in bytes, KiB, MiB, GiB or TiB by magnitude ("40.0 GiB", not "40960.0 MiB"), and a
   dash when a size is unknown.
+- The page names job states and reasons in plain words ("Waiting for the library", "Eight attempts failed.
+  Retry later, or check the link.") instead of the raw codes, and keeps each code in small text a person
+  can quote. A refusal the server names in its reply ("reason", else "error") gets its own sentence, with
+  the code after it. `inbox/tests/test_page.py` fails when the server gains a state or code the page has
+  no words for.

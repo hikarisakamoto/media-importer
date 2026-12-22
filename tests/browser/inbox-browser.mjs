@@ -38,7 +38,7 @@ const browser = spawn(binary, ["--headless", "--no-first-run", "--disable-backgr
   {stdio:["ignore","ignore","ignore","pipe","pipe"]});
 let serial = 0, pending = "", sessionId;
 const calls = new Map(), requests = [], errors = [];
-let jobStatus = 201;
+let jobStatus = 201, jobReply = {};
 function send(method, params = {}) {
   const id = ++serial;
   return new Promise((resolve, reject) => {
@@ -117,6 +117,7 @@ async function fixture({requestId, request}) {
         if (request.method === "POST") {
           responseCode = jobStatus;
           if (jobStatus === 409) data = {duplicate_of:"A"};
+          else if (jobStatus !== 201) data = jobReply;
         }
         else if (!name) responseCode = 401;
         else data = {jobs:jobList};
@@ -196,10 +197,43 @@ try {
   assert.ok((await cardText("D")).includes("1.5 KiB of 40.0 GiB"));
   assert.ok((await cardText("E")).includes("700 MiB of 700 MiB"));
   assert.equal(await js(`/NaN|MiB of 0|undefined/.test($("jobs").textContent)`), false);
+  // Every state the page knows, plus codes it does not know: labels in plain words, codes kept as small text.
+  const states = await js(`Object.keys(STATES)`);
+  const queue = jobList.splice(0);
+  jobList.push(...states.map((state, n) => ({id:`S${n}`, state, provider:"direct"})),
+    {id:"F1", state:"failed", provider:"direct", last_error_code:"retry-exhausted"},
+    {id:"R1", state:"review", provider:"direct", review_reason:"sample"},
+    {id:"U1", state:"teleporting", provider:"direct", last_error_code:"cosmic-ray"},
+    {id:"U2", state:"failed", provider:"direct", last_error_code:"constructor"});
+  await js(`$("refresh").click()`);
+  await until(`$("jobs").children.length === ${jobList.length}`);
+  const cards = await js(`[...$("jobs").children].map(a => ({head:a.querySelector("h3").textContent,
+    small:a.querySelector("small").textContent, text:a.textContent,
+    reason:[...a.querySelectorAll("p[title]")].map(p => [p.title, p.textContent])}))`);
+  const labels = await js(`STATES`);
+  jobList.forEach((job, n) => {
+    const shown = cards[n], code = job.review_reason || job.last_error_code;
+    assert.equal(shown.head, `auto · direct · ${labels[job.state]?.[0] ?? job.state}`, job.id);
+    assert.equal(shown.small, [job.id, job.state, code].filter(Boolean).join(" · "), job.id);
+    if (labels[job.state]?.[1]) assert.ok(shown.text.includes(labels[job.state][1]), job.id);
+    assert.deepEqual(shown.reason, code ? [[code, {"retry-exhausted":"Eight attempts failed. Retry later, or check the link.",
+      sample:"This looks like a short sample, not the full video.", "cosmic-ray":"cosmic-ray",
+      constructor:"constructor"}[code]]] : [], job.id);
+  });
+  assert.ok(states.every(state => labels[state][0] !== state && /^[A-Z]/.test(labels[state][0])));
+  assert.deepEqual(await js(`[...$("filter").options].map(o => [o.value, o.textContent])`),
+    [["", "Latest 100"], ...["review","quarantine","pending-selection","failed","downloading","imported"]
+      .map(state => [state, labels[state][0]])]);
+  jobList.splice(0, Infinity, ...queue);
+  await js(`$("refresh").click()`);
+  await until(`$("jobs").children.length === ${jobList.length}`);
   await js(`document.querySelector("#jobs button").click()`);
   await until(`$("modal").open`);
   assert.equal(await js(`$("detail").textContent.includes(${JSON.stringify(hostile)}) && !document.querySelector("img")`), true);
   assert.equal(await js(`$("detail").textContent.includes("5.5 GiB")`), true);
+  assert.deepEqual(await js(`[$("detail").querySelector("h2").textContent, $("detail").querySelector("p[title]").title]`),
+    ["Needs a check", "title"]);
+  assert.ok((await js(`$("detail").textContent`)).includes("The title could not be read from the file name."));
   await js(`$("close").click(); [...document.querySelectorAll("#jobs button")].filter(b => b.textContent === "Inspect")[1].click()`);
   await until(`$("modal").open && $("detail").textContent.includes(".mp4")`);
   assert.equal(await js(`!$("detail").querySelector("form") && $("detail").textContent.includes("Delete staged file")`), true);
@@ -232,10 +266,18 @@ try {
   assert.deepEqual((await send("Page.getNavigationHistory")).entries.map(e => e.url), history.entries.map(e => e.url));
   await js(`$("item").value="42"; $("send").click()`);
   await until(`$("notice").textContent.includes("numeric")`);
-  for (const [status, message] of [[409,"Already queued"],[422,"Unsupported input"],[201,"Queued."]]) {
+  // A refusal the server names gets its sentence and keeps its code; an unknown code falls back to the status.
+  for (const [status, message, reply = {}] of [[409,"Already queued"],[422,"Unsupported input"],
+      [429, "The queue is full. Wait for some downloads to finish. (queue-full)", {error:"queue-full"}],
+      [422, "This is a Stremio addon link, not a file. Use Copy video download link in Stremio. (addon)",
+        {error:"unsupported", reason:"addon"}],
+      [422, "Unsupported input. Check the source or title. (mystery-code)", {error:"unsupported", reason:"mystery-code"}],
+      [403, "This action is restricted. (constructor)", {error:"constructor"}],
+      [201,"Queued."]]) {
     jobStatus = status;
-    await js(`$("file").value="7"; $("send").click()`);
-    await until(`$("notice").textContent.includes(${JSON.stringify(message)})`);
+    jobReply = reply;
+    await js(`$("notice").textContent=""; $("file").value="7"; $("send").click()`);
+    await until(`$("notice").textContent.${reply.error ? "endsWith" : "includes"}(${JSON.stringify(message)})`);
     const post = requests.findLast(r => r.method==="POST" && r.url.endsWith("/jobs"));
     assert.deepEqual(JSON.parse(post.postData), {category:"auto",source:{type:"torbox",kind:"torrent",item:42,file:7}});
   }
