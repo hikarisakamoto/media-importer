@@ -75,15 +75,32 @@ There are no released images yet.
   client archive, the engine's corresponding source, the contracts and the database schema. See
   `docs/releasing.md`. No release has been made yet.
 - Weekly Dependabot updates for the workflows' GitHub Actions.
+
+### Fixed
+
+- The page shows sizes in bytes, KiB, MiB, GiB or TiB by magnitude ("40.0 GiB", not "40960.0 MiB"), and a
+  dash when a size is unknown.
+- The page names job states and reasons in plain words ("Waiting for the library", "Eight attempts failed.
+  Retry later, or check the link.") instead of the raw codes, and keeps each code in small text a person
+  can quote. A refusal the server names in its reply ("reason", else "error") gets its own sentence, with
+  the code after it. `inbox/tests/test_page.py` fails when the server gains a state or code the page has
+  no words for.
+- The page offers Cancel in every state where the server accepts it: also `resolving`, `link-expired`, and
+  a `review` that was set aside before its files were checked (no reason). Such a review no longer offers
+  Inspect, which the server always refused for it. `inbox/tests/test_page.py` compares the page's
+  controls with what the server accepts in each state.
+- "Review Watch Later" says once, in plain words, that files cannot be removed while the inbox cannot tell
+  whether someone is watching them, instead of a removal notice under every file. "First setup" leaves the
+  sign-in choices for the rest of the visit once an owner exists: after a setup, after the server refuses
+  one (with a sentence saying why), or after any sign-in.
+- The page names failing health checks in plain words, each with its code ("network filter (egress)").
+- A download's progress bar has an accessible name ("Downloaded"); screen readers announced it without one.
 - Tests tying `rpc.BOUND` to the engine's `max-download-result`, and the four relay streams to the engine's
   `max-connection-per-server` and `split` (`inbox/tests/test_engine_contract.py`).
 - A pair test on real images (`tests/integration/pair_test.sh`, its own CI job): the inbox's client, driver
   and health check against the engine image and a stock aria2, with a local source, on a Docker network
   with no route out.
 - Each aria2 source file the engine's patch changes now carries a one-line notice saying so, with the year.
-
-### Fixed
-
 - An `addUri` the engine answers with an error counts as a failed attempt; the job ends `failed` with
   `retry-exhausted` after the usual eight attempts (`media-inbox: dispatch failed (engine-refused)`) instead
   of being tried again every pass without counting.
