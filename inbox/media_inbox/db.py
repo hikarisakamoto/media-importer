@@ -299,6 +299,18 @@ class Queue:
             db.execute("INSERT INTO events(job_id,at,to_state) VALUES(?,?,'queued')", (job_id, now))
             return job_id
 
+    def forget(self, job_id):
+        """Let the source of an imported job be submitted again: set `cleared`, which the duplicate
+        rule above and the `one_source` index ignore. The owner's word that the job's file left the
+        library by other means. The job stays imported and listed, and no file or file record changes;
+        a job already cleared is left as it is."""
+        with self._write() as db:
+            job = self._get(db, job_id)
+            if job["state"] != "imported":
+                raise Conflict("Not imported")
+            if not job["cleared"]:
+                db.execute("UPDATE jobs SET cleared=1 WHERE id=?", (job_id,))
+
     def _move(self, db, job, target, **changes):
         if target == "verifying" and job["expected_size"]:
             changes["bytes_done"] = job["expected_size"]

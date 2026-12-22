@@ -207,3 +207,34 @@ os._exit(24)
         q.transition(first, "imported")
         q.transition(second, "organising")
         self.assertEqual(q.pending()[0]["id"], second)
+
+    def test_forget_frees_the_source_of_an_imported_job_and_nothing_else(self):
+        q = self.queue
+        jobs = {}
+        for state in sorted(module.STATES):
+            job = jobs[state] = self.submit("source-" + state)
+            with q._write() as db:
+                db.execute("UPDATE jobs SET state=? WHERE id=?", (state, job))
+        for state, job in jobs.items():
+            with self.subTest(state=state):
+                if state == "imported":
+                    continue
+                with self.assertRaises(Conflict):
+                    q.forget(job)
+                self.assertEqual(q.get(job)["cleared"], 0)
+        with self.assertRaises(KeyError):
+            q.forget("01JABCDEFGHJKMNPQRSTVWXYZ0")
+        imported = jobs["imported"]
+        with self.assertRaises(Duplicate):
+            self.submit("source-imported")
+        before = dict(q.get(imported))
+        events = self.states(imported)
+        q.forget(imported)
+        self.assertEqual(dict(q.get(imported)), {**before, "cleared": 1})
+        q.forget(imported)                                 # repeated: nothing new is stored
+        self.assertEqual(dict(q.get(imported)), {**before, "cleared": 1})
+        self.assertEqual(self.states(imported), events)
+        again = self.submit("source-imported")
+        self.assertEqual(q.get(again)["state"], "queued")
+        with self.assertRaises(Duplicate):                 # the new job holds the source now
+            self.submit("source-imported")

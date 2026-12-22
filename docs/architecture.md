@@ -115,7 +115,10 @@ written to the `events` table (job, time, from, to), and the API shows the last 
    file number). Direct links are parsed, checked against the scheme and port policy, and their host's
    addresses are vetted before the job is created (this lookup also waits for the egress proof). The
    canonical link is stored only encrypted (below). The same source is refused while an earlier job for
-   it exists, unless that job was cancelled, or was imported and its file later removed through the inbox.
+   it exists, unless that job was cancelled, or was imported and then forgotten by the owner
+   (`POST /api/v1/jobs/<id>/forget`, which sets the job's `cleared` mark and touches no file) or had its
+   files removed through the inbox. When the source comes back, the forgotten job's placed file counts as
+   a copy already in the library only while it is still at its path (step 7).
 2. **Resolve.** The processing worker probes the source (two fetch paths, below) and learns the exact
    size, and a strong ETag when the server gives one.
 3. **Reserve and dispatch.** Inside one transaction the staging budget admits the size and the job
@@ -140,7 +143,11 @@ written to the `events` table (job, time, from, to), and the API shows the last 
    eight characters of the job's id.
 7. **Place.** The confirmed plan is written to the `files` table first. Each file is then published under
    `/data/library/temporary/` by an exclusive hard link, or by a verified copy when the library is on
-   another file system. An existing file is never replaced. The job ends `imported`.
+   another file system. An existing file is never replaced. The job ends `imported`. Before the plan is
+   written, it is compared with the files other jobs placed and the inbox did not remove: the same content
+   sends the job back to review as `duplicate`, the same name as `alternate-version`. A placed file of a
+   forgotten job is left out of that comparison when nothing, or another file, is at its path; when the
+   new job is then placed at that same path, the forgotten job's record of it is marked removed.
 
 ## The two fetch paths
 

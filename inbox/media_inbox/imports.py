@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from . import placement
+from .cleanup import _open
 from .db import Conflict
 from .inventory import SUBTITLE, VIDEO, sanitise
 
@@ -38,7 +39,13 @@ def _key(path):
     return unicodedata.normalize("NFKC", path).casefold()
 
 
-def _duplicate(db, jid, files):
+def _forgotten(row, gone):
+    """True for the record of a placed file whose job the owner forgot and whose file `gone` finds
+    no longer at its Watch Later path: it no longer counts as a copy in the library."""
+    return bool(row["cleared"]) and row["relative"] is not None and gone(row)
+
+
+def _duplicate(db, jid, files, gone=lambda row: False):
     targets, videos = set(), set()
     for f in files:
         extensions = SUBTITLE if f.role == "subtitle" else VIDEO
@@ -54,16 +61,18 @@ def _duplicate(db, jid, files):
             if f.digest in videos:
                 return "duplicate"
             videos.add(f.digest)
-            rows = db.execute("""SELECT f.sha256_full FROM files f
+            rows = db.execute("""SELECT f.sha256_full, t.relative, t.device, t.inode, j.cleared
+                FROM files f JOIN jobs j ON j.id=f.job_id
                 LEFT JOIN temporary_files t ON t.job_id=f.job_id AND t.source=f.path_in_job
                 WHERE f.size=? AND f.sha256_partial=? AND f.job_id!=? AND t.removed IS NULL""",
                               (f.size, f.partial, jid))
-            if any(row[0] == f.digest for row in rows):
+            if any(row[0] == f.digest and not _forgotten(row, gone) for row in rows):
                 return "duplicate"
-    for row in db.execute("""SELECT f.final_path FROM files f LEFT JOIN temporary_files t
+    for row in db.execute("""SELECT f.final_path, t.relative, t.device, t.inode, j.cleared
+            FROM files f JOIN jobs j ON j.id=f.job_id LEFT JOIN temporary_files t
             ON t.job_id=f.job_id AND t.source=f.path_in_job
             WHERE f.job_id!=? AND t.removed IS NULL AND f.final_path IS NOT NULL""", (jid,)):
-        if _key(row[0]) in targets:
+        if _key(row[0]) in targets and not _forgotten(row, gone):
             return "alternate-version"
     return None
 
@@ -111,7 +120,7 @@ class Imports:
             self.queue._ready(job)
             if job["state"] != "review" or job["review_action"] != action:
                 raise Conflict("Not in review")
-            if reason := _duplicate(db, jid, files):
+            if reason := _duplicate(db, jid, files, self._gone):
                 self.queue._move(db, job, "review", review_reason=reason, review_action=None)
                 return reason
             self.queue._move(db, job, "organising", review_reason=None, review_action=None)
@@ -119,6 +128,17 @@ class Imports:
                 sha256_partial,sha256_full,device,inode,state) VALUES(?,?,?,?,?,?,?,?,?,'planned')""",
                            [(jid, f.source, f.target, f.role, f.size, f.partial, f.digest,
                              f.device, f.inode) for f in files])
+
+    def _gone(self, row):
+        """True when the file a record names is no longer at its Watch Later path: nothing is there,
+        or another file is. Anything that cannot be read counts as still there."""
+        try:
+            with _open(self.cleanup.root, row["relative"]) as (_, _, identity):
+                return identity[:2] != (row["device"], row["inode"])
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        except (OSError, Conflict):
+            return False
 
     def _gate(self, jid, size):
         with self.queue._connection() as db:
@@ -168,6 +188,11 @@ class Imports:
             self._gate(jid, 0)
             with self.queue._write() as db:
                 for row in rows:
+                    # Placement never replaces a file, so a forgotten job's record of this path names
+                    # a file that is gone. Marked removed, it gives the path to this job's record.
+                    db.execute("""UPDATE temporary_files SET removed=? WHERE relative=? AND removed IS NULL
+                        AND job_id IN (SELECT id FROM jobs WHERE cleared=1 AND state='imported')""",
+                               (self.queue.clock(), row["final_path"]))
                     self.cleanup.register(db, jid, row["path_in_job"], row["final_path"])
                 matched = db.execute("""SELECT count(*) FROM files f JOIN temporary_files t
                     ON t.job_id=f.job_id AND t.source=f.path_in_job

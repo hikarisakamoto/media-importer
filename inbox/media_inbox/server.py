@@ -24,6 +24,7 @@ PUBLIC = ("id,state,created_at,updated_at,category_hint,provider,expected_size,b
           "last_error_code,next_attempt_at,review_reason")
 REVIEW = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})/(fix|release|inspect|discard)")
 JOB = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})(?:/(pause|resume|retry|cancel))?")
+FORGET = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})/forget")
 DEVICE = re.compile(r"/api/v1/devices/([a-z0-9][a-z0-9_-]{0,62})(/rotate)?")
 ASSETS = {"/": ("index.html", "text/html"), "/inbox.js": ("inbox.js", "text/javascript"),
           "/stream.js": ("stream.js", "text/javascript"),
@@ -105,6 +106,13 @@ def _body(stream, length):
         return data
     except (ValueError, RecursionError):
         raise Denied(400) from None
+
+
+def _shown(row):
+    """A job as the API shows it: the PUBLIC columns, and whether its source may be submitted again."""
+    job = dict(row)
+    job["forgotten"] = bool(job.pop("cleared"))
+    return job
 
 
 class Jobs:
@@ -219,6 +227,13 @@ class Jobs:
                 return 200, self.organiser.held(jid, data["confirm"])
             state = self.organiser.request(jid, action, data)
             return (200 if state == "imported" else 202), {"id": jid, "state": state}
+        if method == "POST" and not query and (match := FORGET.fullmatch(path)):
+            # The owner's counterpart of a removal through the cleanup routes, so it takes their word.
+            self.auth.authorize(request, "cleanup")
+            if length:
+                raise Denied(400)
+            self.queue.forget(match[1])
+            return 200, {"id": match[1], "state": "imported", "forgotten": True}
         if method == "POST" and path == "/jobs" and not query:
             name = self.auth.authorize(request, "submit")
             return self._submit(name, _body(stream, length))
@@ -244,14 +259,14 @@ class Jobs:
             if method == "GET" and not action:
                 self.auth.authorize(request, "details")
                 with self.queue._connection() as db:
-                    row = db.execute(f"SELECT {PUBLIC} FROM jobs WHERE id=?", (job_id,)).fetchone()
+                    row = db.execute(f"SELECT {PUBLIC},cleared FROM jobs WHERE id=?", (job_id,)).fetchone()
                     if not row:
                         raise KeyError
                     events = db.execute("""
                         SELECT at,from_state,to_state FROM events WHERE job_id=?
                         ORDER BY seq DESC LIMIT 100
                     """, (job_id,)).fetchall()
-                return 200, {**row, "events": list(map(dict, reversed(events)))}
+                return 200, {**_shown(row), "events": list(map(dict, reversed(events)))}
             if method == "POST" and action:
                 self.auth.authorize(request, action)
                 if keep:
@@ -271,10 +286,10 @@ class Jobs:
             raise ValueError
         with self.queue._connection() as db:
             rows = db.execute(f"""
-                SELECT {PUBLIC} FROM jobs WHERE (? IS NULL OR state=?)
+                SELECT {PUBLIC},cleared FROM jobs WHERE (? IS NULL OR state=?)
                 ORDER BY seq DESC LIMIT ?
             """, (state, state, int(limit)))
-            return 200, {"jobs": list(map(dict, rows))}
+            return 200, {"jobs": list(map(_shown, rows))}
 
     def _submit(self, name, data, *, canary=False):
         try:

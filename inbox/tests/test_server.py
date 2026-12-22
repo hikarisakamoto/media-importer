@@ -475,6 +475,40 @@ class JobTests(unittest.TestCase):
                 for needle in (b"CANARY", token.encode(), self.owner.cookie.encode()):
                     self.assertFalse(needle in content, "unexpected plaintext in state or logs")
 
+    def test_forget_is_for_the_owner_and_frees_the_source_of_an_imported_job(self):
+        ident = self.post(dict(url=URL))[1]["id"]
+        route = f"/api/v1/jobs/{ident}/forget"
+        device_session = Request(ORIGIN, cookie=self.auth.login(Request(ORIGIN), token=self.device.bearer)
+                                 .split(";")[0].split("=", 1)[1])
+
+        def forget(actor=self.owner, target=route, body=b""):
+            return self.api.handle(actor, "POST", target, io.BytesIO(body), len(body))
+
+        self.assertEqual(forget(), (409, {"error": "invalid-state"}))       # queued, not imported
+        with self.queue._write() as db:
+            db.execute("UPDATE jobs SET state='imported' WHERE id=?", (ident,))
+        self.assertEqual(self.post(dict(url=URL)), (409, {"duplicate_of": ident}))
+        # Refused as the other owner routes refuse: devices, a device's session, no Origin, nobody.
+        for actor, status in ((self.device, 403), (device_session, 403), (Request(cookie=self.owner.cookie), 403),
+                              (Request(ORIGIN), 401)):
+            with self.subTest(status=status, actor=actor):
+                self.assertEqual(forget(actor)[0], status)
+        self.assertEqual(forget(body=b"{}")[0], 400)
+        self.assertEqual(forget(target=route + "?now=1")[0], 400)
+        self.assertEqual(forget(target="/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/forget"),
+                         (404, {"error": "not-found"}))
+        self.assertEqual(self.queue.get(ident)["cleared"], 0)
+        self.assertEqual([job["forgotten"] for job in self.get("jobs")["jobs"]], [False])
+        before = dict(self.queue.get(ident))
+        reply = (200, {"id": ident, "state": "imported", "forgotten": True})
+        self.assertEqual(forget(), reply)
+        self.assertEqual(forget(), reply)
+        self.assertEqual(dict(self.queue.get(ident)), {**before, "cleared": 1})
+        self.assertEqual(self.get("jobs/" + ident)["forgotten"], True)
+        self.assertEqual(self.post(dict(url=URL))[0], 201)
+        self.assertEqual([(job["state"], job["forgotten"]) for job in self.get("jobs")["jobs"]],
+                         [("queued", False), ("imported", True)])
+
     def test_browser_account_lifecycle_and_restricted_setup(self):
         server = SimpleNamespace(jobs=self.api, trusted_peers=set())
 
