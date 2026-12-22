@@ -28,7 +28,6 @@ that is missing or invalid, never its value, and then exits with status 1. `INBO
 | `ALLOW_HTTP` | `true` also accepts `http://` links; `false` accepts only `https://`. | `false` | never |
 | `ALLOWED_PORTS` | Comma-separated ports a submitted link or a redirect may use. | `80,443,8443` | never |
 | `IMPORT_AUTO_ACCEPT` | `true` imports a validated single-video job without waiting for confirmation. | `false` | never |
-| `JELLYFIN_NOTIFY` | Must stay `false`: `--serve` refuses `true`. | `false` | never |
 | `ARIA2_RPC_HOST` | Host name or address of the download engine's JSON-RPC endpoint (letters, digits, `.` and `-`). | `engine-rpc` | never |
 | `ARIA2_RPC_PORT` | Port of that endpoint, 1 to 65535. | `6800` | never |
 | `BACKUP_SLOT_UTC` | Daily time, `HH:MM` in UTC, of the database copy in `/state/backup`. | `03:30` | never |
@@ -40,6 +39,8 @@ that is missing or invalid, never its value, and then exits with status 1. `INBO
 | `RELAY_PEER` | IPv4 address of the engine, the relay's only allowed client. Same rules as `INBOX_GATEWAY`. | none | the provider is enabled |
 
 Numbers are plain decimal integers of at least 1. Flags are `true` or `false`, in any letter case.
+Variables that are not in this table are ignored, so a key that a later version no longer reads
+does not stop the service.
 
 ## Fixed paths and ports in the container
 
@@ -76,4 +77,6 @@ container runs as:
   defaults are the values earlier builds used, so nothing changes if they are left out.
 - `TORBOX_AUTH=bearer` is refused when the settings are read, so `--check-config` names it. Earlier
   builds accepted it there and refused it only at `--serve`. Use `query` or `disabled`.
+- `JELLYFIN_NOTIFY` is no longer read. The inbox never notified Jellyfin, and earlier builds refused
+  `true`; a leftover `JELLYFIN_NOTIFY=false` is ignored and can be deleted.
 - Backup file names (`inbox-<date>.sqlite`), marker file names and the marker lines are unchanged.

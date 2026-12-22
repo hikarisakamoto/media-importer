@@ -30,6 +30,9 @@ There are no released images yet.
 
 - `TORBOX_AUTH=bearer`. No transport existed for it, so the service refused to start with it. It is now
   refused when the settings are read, and `--check-config` names it. Use `query` or `disabled`.
+- `JELLYFIN_NOTIFY`. Only `false` let the service start, and nothing read it. The key is now ignored like
+  any other variable the inbox does not read, so an env file that still sets it keeps working; delete
+  the line when convenient.
 
 ### Added
 

@@ -74,12 +74,9 @@ class RuntimeTest(unittest.TestCase):
         for gateway in ("", "proxy", "0.0.0.0", "224.1.1.1", "127.0.0.1/8"):
             with self.subTest(gateway=gateway), self.assertRaisesRegex(ConfigError, "INBOX_GATEWAY"):
                 runtime.serve(None, {"INBOX_GATEWAY": gateway}, Path("/missing"))
-        for key in ("jellyfin_notify", "torbox_auth"):
-            settings = SimpleNamespace(import_auto_accept=False, jellyfin_notify=False,
-                                       torbox_auth="disabled")
-            setattr(settings, key, True)
-            with self.subTest(key=key), self.assertRaisesRegex(ConfigError, key.upper()):
-                runtime.assemble(settings, Path("/missing"), Path("/missing"))
+        settings = SimpleNamespace(import_auto_accept=False, torbox_auth="bearer")
+        with self.assertRaisesRegex(ConfigError, "TORBOX_AUTH"):
+            runtime.assemble(settings, Path("/missing"), Path("/missing"))
 
     def test_dependency_retry_and_clean_stop(self):
         stop, server = threading.Event(), Server()

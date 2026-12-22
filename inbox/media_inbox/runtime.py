@@ -52,8 +52,6 @@ def assemble(settings, root, state, *, api=None, relay=None):
     if (settings.torbox_auth not in ("disabled", "query")
             or enabled_provider != (api is not None) or enabled_provider != (relay is not None)):
         raise ConfigError("TORBOX_AUTH")
-    if settings.jellyfin_notify:
-        raise ConfigError("JELLYFIN_NOTIFY")
     accounts = providers.load(root / "providers")
     # Keep arbitrary direct-link credential profiles out of the service.
     accepted = providers.Providers(accounts.require_torbox() if enabled_provider else None, ())

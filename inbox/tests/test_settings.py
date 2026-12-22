@@ -44,8 +44,7 @@ class SettingsTests(unittest.TestCase):
             "LIBRARY_ID", "PUBLIC_ORIGIN", "INBOX_GATEWAY", "MEDIA_MIN_FREE_GIB", "MEDIA_DOWNLOADS_MAX_GIB",
             "MEDIA_LIBRARY_SOFT_GIB", "MAX_JOB_GIB", "MAX_QUEUE", "SUBMISSIONS_PER_HOUR", "ALLOW_HTTP",
             "ALLOWED_PORTS", "ARIA2_RPC_HOST", "ARIA2_RPC_PORT", "TORBOX_AUTH", "TORBOX_SPLITS", "RELAY_BIND",
-            "RELAY_PEER", "BACKUP_SLOT_UTC", "BACKUP_GRACE_SECONDS", "IMPORT_AUTO_ACCEPT", "JELLYFIN_NOTIFY",
-            "INBOX_SETUP"})
+            "RELAY_PEER", "BACKUP_SLOT_UTC", "BACKUP_GRACE_SECONDS", "IMPORT_AUTO_ACCEPT", "INBOX_SETUP"})
 
     def test_invalid_fields(self):
         for key, value in [
@@ -65,6 +64,16 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(key=key, value=value):
                 with self.assertRaisesRegex(ConfigError, f"^{key}$"):
                     Settings.from_env(ENV | {key: value})
+
+    def test_keys_it_does_not_read_are_ignored(self):
+        # The environment holds more than the inbox's settings, and an env file written for an
+        # earlier build may still set a retired key such as JELLYFIN_NOTIFY: neither stops startup.
+        expected = Settings.from_env(ENV)
+        for value in ("false", "true", "synthetic-invalid-value"):
+            with self.subTest(value=value):
+                self.assertEqual(Settings.from_env(ENV | {"JELLYFIN_NOTIFY": value, "UNRELATED": value}),
+                                 expected)
+        self.assertNotIn("jellyfin_notify", Settings.__slots__)
 
     def test_relay_addresses_are_required_with_the_provider(self):
         enabled = ENV | {"TORBOX_AUTH": "query", "TORBOX_LIFETIME_SECONDS": "600",

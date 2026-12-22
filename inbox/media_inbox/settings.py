@@ -48,6 +48,8 @@ def flag(env: Mapping[str, str], key: str) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class Settings:
+    """The inbox's settings. Keys it does not read, including retired ones, are ignored."""
+
     library_id: UUID
     public_origin: str
     min_free_gib: int
@@ -59,7 +61,6 @@ class Settings:
     allow_http: bool
     allowed_ports: frozenset[int]
     import_auto_accept: bool
-    jellyfin_notify: bool
     torbox_lifetime: int = 0
     torbox_auth: str = "disabled"
     torbox_splits: int = 1
@@ -122,7 +123,6 @@ class Settings:
                 for port in env.get("ALLOWED_PORTS", "80,443,8443").split(",")
             ),
             import_auto_accept=flag(env, "IMPORT_AUTO_ACCEPT"),
-            jellyfin_notify=flag(env, "JELLYFIN_NOTIFY"),
             torbox_lifetime=lifetime, torbox_auth=auth,
             torbox_splits=positive("TORBOX_SPLITS", env.get("TORBOX_SPLITS", "1"), 4),
             relay_bind=relay[0], relay_peer=relay[1],
