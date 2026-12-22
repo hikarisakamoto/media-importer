@@ -303,7 +303,10 @@ class RaceTests(InventoryTestCase):
                     child.unlink()
                 self.stage({"Film.mkv": MKV, "Other.mkv": MKV})
                 path = self.job / "Other.mkv"
-                with self.swap_before_open("Other.mkv", lambda: (path.unlink(), replace(path))):
+                # Move the listed file away instead of unlinking it: its inode stays allocated, so the
+                # replacement cannot be given the same number and pass for the listed entry.
+                aside = self.tmp / f"listed-{label}"
+                with self.swap_before_open("Other.mkv", lambda: (os.rename(path, aside), replace(path))):
                     result = self.scan()
                 self.assertEqual(result.decision, "quarantine")
                 self.assertIn("race", result.reasons)
