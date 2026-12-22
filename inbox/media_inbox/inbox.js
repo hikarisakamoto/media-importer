@@ -106,6 +106,20 @@ const REFUSALS = {
   "provider-key-exposed": "TorBox sent a link that showed the account key, so it was not used. Ask the owner.",
   "provider-unavailable": "TorBox could not be reached. Try again later."
 };
+// The states in which the server accepts each job control the page offers: its own table of controls,
+// less the states where it then refuses one. It refuses to cancel "verifying" always and
+// "waiting-library" because the job's library plan is already written. A review or quarantine held for
+// the owner's check (it has a reason) is not cancellable either; one without a reason was set aside
+// before its files were checked, and only cancelling it can move it on. test_page.py checks all of this.
+const CONTROLS = {
+  "pause": ["downloading"],
+  "resume": ["paused"],
+  "retry": ["failed"],
+  "cancel": ["queued", "resolving", "pending-selection", "pending-provider", "waiting-space", "downloading",
+             "paused", "link-expired", "failed"]
+};
+const unchecked = job => ["review", "quarantine"].includes(job.state) && !job.review_reason;
+const allowed = (action, job) => CONTROLS[action].includes(job.state) || (action === "cancel" && unchecked(job));
 // Only the table's own entries: a code such as "constructor" must not reach Object.prototype.
 const entry = (table, code) => typeof code === "string" && Object.prototype.hasOwnProperty.call(table, code) ?
   table[code] : undefined;
@@ -351,7 +365,8 @@ async function choose(job) {
 }
 // What happened in plain words, with the codes kept as small text a person can quote.
 function explain(parent, job) {
-  const help = (entry(STATES, job.state) || ["", ""])[1];
+  const help = unchecked(job) ? "It was set aside before its files could be checked. Cancel it, then add it again if you still want it."
+    : (entry(STATES, job.state) || ["", ""])[1];
   if (help) node(parent, "p", help);
   const code = job.review_reason || job.last_error_code;
   if (code) node(parent, "p", entry(REASONS, code) || code).title = code;
@@ -371,13 +386,14 @@ function card(job) {
   if (job.next_attempt_at) node(box, "p", `Next attempt: ${new Date(job.next_attempt_at*1000).toLocaleString()}`);
   const actions = node(box, "div");
   actions.className = "actions";
-  const action = {downloading:"pause",paused:"resume",failed:"retry"}[job.state];
-  if (action) button(actions, action[0].toUpperCase() + action.slice(1), () => changed(`jobs/${job.id}/${action}`));
-  if (["queued","downloading","paused","failed","waiting-space","pending-provider","pending-selection"].includes(job.state))
+  for (const action of ["pause", "resume", "retry"]) {
+    if (allowed(action, job)) button(actions, action[0].toUpperCase() + action.slice(1), () => changed(`jobs/${job.id}/${action}`));
+  }
+  if (allowed("cancel", job))
     button(actions, "Cancel", () => {
       if (confirm("Cancel job and remove its partial download?")) return changed(`jobs/${job.id}/cancel`);
     }, true);
-  if (owner && ["review","quarantine"].includes(job.state)) button(actions, "Inspect", () => inspect(job));
+  if (owner && ["review","quarantine"].includes(job.state) && !unchecked(job)) button(actions, "Inspect", () => inspect(job));
   if (owner && job.state === "pending-selection") button(actions, "Choose file", () => choose(job));
 }
 let revision = 0;

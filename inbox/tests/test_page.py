@@ -8,10 +8,11 @@ here until the page has words for it.
 import ast
 import json
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
-from media_inbox import db, inventory
+from media_inbox import db, inventory, server
 
 PACKAGE = Path(db.__file__).resolve().parent
 PAGE = (PACKAGE / "inbox.js").read_text(encoding="utf-8")
@@ -20,6 +21,16 @@ PAGE = (PACKAGE / "inbox.js").read_text(encoding="utf-8")
 # they say only that the request was malformed, refused, unknown, out of date or not possible now.
 GENERIC = {"bad-request", "unauthorized", "forbidden", "not-found", "invalid-state",
            "unavailable", "unsupported", "account-request-denied"}
+
+
+# Controls the server's table allows in a state but request_control() then refuses for every job the
+# server leaves in that state: "verifying" always, "waiting-library" because organising wrote the job's
+# library plan (rows in `files` with a final path) before it had to wait.
+REFUSED = {"cancel": {"verifying", "waiting-library"}}
+# Review and quarantine: refused while the job is held for the owner's check (the organiser sets a reason
+# and a snapshot together), accepted when the job was set aside without either. The page offers Cancel
+# only to the second kind, which it tells by the missing reason.
+UNCHECKED = {"cancel": {"review", "quarantine"}}
 
 
 def table(name):
@@ -119,7 +130,49 @@ def reply_codes():
     return codes
 
 
+def offered(controls, action, state, reason):
+    """The page's rule, as inbox.js `allowed()` states it."""
+    return state in controls[action] or (action == "cancel" and state in UNCHECKED["cancel"] and not reason)
+
+
 class PageTables(unittest.TestCase):
+    def test_controls_match_the_server_table(self):
+        controls = {action: set(states) for action, states in table("CONTROLS").items()}
+        routed = re.search(r"\(([a-z|]+)\)\)\?$", server.JOB.pattern)[1].split("|")
+        self.assertEqual(set(controls), set(routed))
+        for action, states in controls.items():
+            with self.subTest(action=action):
+                refused, unchecked = REFUSED.get(action, set()), UNCHECKED.get(action, set())
+                self.assertEqual(states | refused | unchecked, set(db._CONTROLS[action]))
+                self.assertFalse(states & (refused | unchecked))
+
+    def test_controls_match_what_the_server_accepts(self):
+        controls = {action: set(states) for action, states in table("CONTROLS").items()}
+        # Each state as the server leaves a job in it; review and quarantine both ways.
+        cases = [(state, None) for state in sorted(db.STATES) if state not in {"review", "quarantine"}]
+        cases += [(state, reason) for state in ("review", "quarantine") for reason in (None, "title")]
+        with tempfile.TemporaryDirectory() as folder:
+            queue = db.Queue(Path(folder) / "inbox.sqlite")
+            for n, (state, reason) in enumerate(cases):
+                for action in controls:
+                    job = queue.submit(f"example-{n}-{action}", submitter="test")
+                    with queue._write() as conn:
+                        conn.execute("UPDATE jobs SET state=?, review_reason=?, review_snapshot=? WHERE id=?",
+                                     (state, reason, reason and "0" * 64, job))
+                        if state == "waiting-library":
+                            conn.execute("INSERT INTO files(job_id,path_in_job,final_path,role,size,state) "
+                                         "VALUES(?,'media.mkv','Example (2001)/Example (2001).mkv','video',1,'planned')",
+                                         (job,))
+                    try:
+                        queue.request_control(job, action)
+                        accepted = True
+                    except db.Conflict:
+                        accepted = False
+                    with self.subTest(action=action, state=state, reason=reason):
+                        self.assertEqual(offered(controls, action, state, reason), accepted)
+                    with queue._write() as conn:  # only one job may be organising at a time
+                        conn.execute("UPDATE jobs SET state='cancelled', control=NULL WHERE id=?", (job,))
+
     def test_every_state_has_a_label(self):
         states = table("STATES")
         self.assertEqual(set(states), set(db.STATES))

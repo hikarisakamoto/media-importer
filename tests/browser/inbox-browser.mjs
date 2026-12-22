@@ -125,6 +125,7 @@ async function fixture({requestId, request}) {
       case "/api/v1/jobs/A/inspect": data = {items:[{name:hostile, role:"video", size:5 * 2**30 + 2**29}]}; break;
       case "/api/v1/jobs/C/inspect": data = {items:[{name:"media.unknown", role:"unknown", size:500, confirm:"discard"}]}; break;
       case "/api/v1/jobs/B/pause": responseCode = 202; break;
+      case `/api/v1/jobs/${path.split("/")[4]}/cancel`: responseCode = 202; break;
       case "/api/v1/healthz": responseCode = 503; data = {ready:false, reasons:["egress"]}; break;
       case "/api/v1/status": data = {imports:{paused:false}, limits}; break;
       case "/api/v1/settings/limits": limits = JSON.parse(request.postData); break;
@@ -215,12 +216,35 @@ try {
     const shown = cards[n], code = job.review_reason || job.last_error_code;
     assert.equal(shown.head, `auto · direct · ${labels[job.state]?.[0] ?? job.state}`, job.id);
     assert.equal(shown.small, [job.id, job.state, code].filter(Boolean).join(" · "), job.id);
-    if (labels[job.state]?.[1]) assert.ok(shown.text.includes(labels[job.state][1]), job.id);
+    const setAside = ["review", "quarantine"].includes(job.state) && !job.review_reason;
+    if (labels[job.state]?.[1] && !setAside) assert.ok(shown.text.includes(labels[job.state][1]), job.id);
     assert.deepEqual(shown.reason, code ? [[code, {"retry-exhausted":"Eight attempts failed. Retry later, or check the link.",
       sample:"This looks like a short sample, not the full video.", "cosmic-ray":"cosmic-ray",
       constructor:"constructor"}[code]]] : [], job.id);
   });
   assert.ok(states.every(state => labels[state][0] !== state && /^[A-Z]/.test(labels[state][0])));
+  // The controls each card offers are the ones the server accepts in that state (see inbox/tests/test_page.py).
+  const cancellable = ["queued", "resolving", "pending-selection", "pending-provider", "waiting-space", "downloading",
+    "paused", "link-expired", "failed"];
+  const held = job => ["review", "quarantine"].includes(job.state);
+  const offers = await js(`[...$("jobs").children].map(a => [...a.querySelectorAll("button")].map(b => b.textContent))`);
+  jobList.forEach((job, n) => assert.deepEqual(offers[n], [
+    ...({downloading:["Pause"], paused:["Resume"], failed:["Retry"]}[job.state] ?? []),
+    ...(cancellable.includes(job.state) || (held(job) && !job.review_reason) ? ["Cancel"] : []),
+    ...(held(job) && job.review_reason ? ["Inspect"] : []),
+    ...(job.state === "pending-selection" ? ["Choose file"] : [])], `${job.id} ${job.state}`));
+  for (const state of ["resolving", "link-expired", "review"]) {
+    const n = jobList.findIndex(job => job.state === state && !job.review_reason);
+    const before = requests.length;
+    await js(`window.confirm = () => true; $("notice").textContent = "";
+      [...$("jobs").children[${n}].querySelectorAll("button")].find(b => b.textContent === "Cancel").click()`);
+    await until(`$("notice").textContent === "Request accepted."`);
+    const sent = requests.slice(before).find(r => r.url.endsWith("/cancel"));
+    assert.equal(sent?.url, `${origin}/api/v1/jobs/${jobList[n].id}/cancel`, state);
+    assert.equal(sent.method, "POST");
+    assert.ok(!sent.hasPostData, state);
+  }
+  assert.ok((await cardText("S" + states.indexOf("review"))).includes("set aside before its files could be checked"));
   assert.deepEqual(await js(`[...$("filter").options].map(o => [o.value, o.textContent])`),
     [["", "Latest 100"], ...["review","quarantine","pending-selection","failed","downloading","imported"]
       .map(state => [state, labels[state][0]])]);

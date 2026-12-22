@@ -75,3 +75,7 @@ There are no released images yet.
   can quote. A refusal the server names in its reply ("reason", else "error") gets its own sentence, with
   the code after it. `inbox/tests/test_page.py` fails when the server gains a state or code the page has
   no words for.
+- The page offers Cancel in every state where the server accepts it: also `resolving`, `link-expired`, and
+  a `review` that was set aside before its files were checked (no reason). Such a review no longer offers
+  Inspect, which the server always refused for it. `inbox/tests/test_page.py` compares the page's
+  controls with what the server accepts in each state.
