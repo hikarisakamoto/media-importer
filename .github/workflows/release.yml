@@ -1,0 +1,369 @@
+name: Release
+
+# A pushed tag vX.Y.Z, or a release candidate vX.Y.Z-rc.N, makes a release: the CI suite runs first; both images
+# are built for linux/amd64 and tested; they are pushed to the GitHub container registry under the exact version
+# only, with a build provenance attestation and a bill of materials each; then a GitHub release is created with
+# the assets that docs/releasing.md lists. scripts/release.py does the work that does not need the registry, and
+# runs the same way on a checkout.
+#
+# Every job runs only in a public repository, on the standard runner CI uses. The only credential is the
+# workflow's own token; each job gets only the permissions it needs.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+"
+
+permissions: {}
+
+# One release per tag at a time; a release in progress is never cancelled. The group differs from the one
+# ci.yml uses when this workflow calls it (that one is "Release-<ref>"; group names ignore case).
+concurrency:
+  group: release-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    name: CI suite
+    # A job that calls a workflow takes no runs-on or timeout-minutes: each job in ci.yml has its own.
+    if: ${{ !github.event.repository.private }}
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  meta:
+    name: Tag and names
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      inbox_image: ${{ steps.meta.outputs.inbox_image }}
+      engine_image: ${{ steps.meta.outputs.engine_image }}
+      source: ${{ steps.meta.outputs.source }}
+      revision: ${{ steps.meta.outputs.revision }}
+      licenses: ${{ steps.meta.outputs.licenses }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: The tagged commit is on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if ! git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"; then
+            echo "::error::the tagged commit is not on $DEFAULT_BRANCH"
+            exit 1
+          fi
+      - name: Version, image names and label values
+        id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          python3 -B scripts/release.py meta --tag "$TAG" --repository "$REPOSITORY" \
+            --server-url "$SERVER_URL" --sha "$(git rev-parse 'HEAD^{commit}')" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and test the images
+    needs: [tests, meta]
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      inbox_id: ${{ steps.save.outputs.inbox_id }}
+      engine_id: ${{ steps.save.outputs.engine_id }}
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      REVISION: ${{ needs.meta.outputs.revision }}
+      SOURCE: ${{ needs.meta.outputs.source }}
+      LICENSES: ${{ needs.meta.outputs.licenses }}
+      INBOX_REF: ${{ needs.meta.outputs.inbox_image }}:${{ needs.meta.outputs.version }}
+      ENGINE_REF: ${{ needs.meta.outputs.engine_image }}:${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build the inbox image (its test stage runs the unit tests)
+        run: >-
+          docker build --progress=plain --platform linux/amd64 --provenance=false --sbom=false
+          --build-arg "VERSION=$VERSION" --build-arg "REVISION=$REVISION"
+          --build-arg "SOURCE=$SOURCE" --build-arg "LICENSES=$LICENSES"
+          --tag "$INBOX_REF" inbox/
+      - name: Build the engine image
+        run: >-
+          docker build --progress=plain --platform linux/amd64 --provenance=false --sbom=false
+          --build-arg "IMAGE_VERSION=$VERSION" --build-arg "IMAGE_REVISION=$REVISION"
+          --build-arg "IMAGE_SOURCE=$SOURCE"
+          --tag "$ENGINE_REF" engine/
+      - name: Test the engine image
+        run: engine/tests/test_image.sh "$ENGINE_REF"
+      - name: Check the version labels
+        run: |
+          for ref in "$INBOX_REF" "$ENGINE_REF"; do
+            label=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$ref")
+            if [ "$label" != "$VERSION" ]; then
+              echo "::error::$ref carries version label '$label', expected '$VERSION'"
+              exit 1
+            fi
+          done
+          mkdir -p "$RUNNER_TEMP/sbom" "$RUNNER_TEMP/images"
+      - name: Bill of materials of the inbox image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.INBOX_REF }}
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom/media-inbox-${{ env.VERSION }}.spdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+      - name: Bill of materials of the engine image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.ENGINE_REF }}
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom/media-engine-${{ env.VERSION }}.spdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+      - name: Save the images
+        id: save
+        run: |
+          docker save --output "$RUNNER_TEMP/images/inbox.tar" "$INBOX_REF"
+          docker save --output "$RUNNER_TEMP/images/engine.tar" "$ENGINE_REF"
+          echo "inbox_id=$(docker image inspect --format '{{.Id}}' "$INBOX_REF")" >> "$GITHUB_OUTPUT"
+          echo "engine_id=$(docker image inspect --format '{{.Id}}' "$ENGINE_REF")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images
+          path: ${{ runner.temp }}/images/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom/
+          if-no-files-found: error
+          retention-days: 1
+
+  assets:
+    name: Release assets
+    needs: [tests, meta]
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Build the assets
+        env:
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          dist=$RUNNER_TEMP/dist meta=$RUNNER_TEMP/meta
+          mkdir -p "$dist" "$meta"
+          revision=$(git rev-parse 'HEAD^{commit}')
+          release() { python3 -B scripts/release.py "$@"; }
+          release meta --tag "$TAG" --repository "$REPOSITORY" --server-url "$SERVER_URL" --sha "$revision" \
+            > "$meta/meta.txt"
+          release client-archive --version "$VERSION" --out "$dist"
+          release engine-source --version "$VERSION" --out "$dist"
+          release contracts --out "$dist" --summary "$meta/contracts.json"
+          after=$(release schema --out "$dist/inbox-schema.sql" --revision "$revision" | sed -n 's/^user_version=//p')
+          release schema-before --tag "$TAG" --after "$after" --summary "$meta/schema.json"
+          release changelog --version "$VERSION" --out "$meta/changelog.md"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-meta
+          path: ${{ runner.temp }}/meta/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Push and attest the images
+    needs: [meta, build, assets]
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      INBOX_IMAGE: ${{ needs.meta.outputs.inbox_image }}
+      ENGINE_IMAGE: ${{ needs.meta.outputs.engine_image }}
+      INBOX_REF: ${{ needs.meta.outputs.inbox_image }}:${{ needs.meta.outputs.version }}
+      ENGINE_REF: ${{ needs.meta.outputs.engine_image }}:${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom
+      - name: Load the tested images
+        env:
+          INBOX_ID: ${{ needs.build.outputs.inbox_id }}
+          ENGINE_ID: ${{ needs.build.outputs.engine_id }}
+        run: |
+          docker load --input "$RUNNER_TEMP/images/inbox.tar"
+          docker load --input "$RUNNER_TEMP/images/engine.tar"
+          for pair in "$INBOX_REF=$INBOX_ID" "$ENGINE_REF=$ENGINE_ID"; do
+            ref=${pair%%=*} expected=${pair#*=}
+            id=$(docker image inspect --format '{{.Id}}' "$ref")
+            if [ -z "$expected" ] || [ "$id" != "$expected" ]; then
+              echo "::error::$ref loaded as $id, but the tested image was $expected"
+              exit 1
+            fi
+          done
+      - name: Sign in to the registry
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Push the exact version tags
+        id: push
+        run: |
+          inbox=$(python3 -B scripts/release.py push "$INBOX_REF")
+          engine=$(python3 -B scripts/release.py push "$ENGINE_REF")
+          mkdir -p "$RUNNER_TEMP/digests"
+          python3 -B scripts/release.py digests --out "$RUNNER_TEMP/digests/digests.txt" "$inbox" "$engine"
+          cat "$RUNNER_TEMP/digests/digests.txt"
+          echo "inbox_digest=${inbox#*@}" >> "$GITHUB_OUTPUT"
+          echo "engine_digest=${engine#*@}" >> "$GITHUB_OUTPUT"
+      - name: Build provenance of the inbox image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.INBOX_IMAGE }}
+          subject-digest: ${{ steps.push.outputs.inbox_digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Build provenance of the engine image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.ENGINE_IMAGE }}
+          subject-digest: ${{ steps.push.outputs.engine_digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Bill of materials of the inbox image, attested
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.INBOX_IMAGE }}
+          subject-digest: ${{ steps.push.outputs.inbox_digest }}
+          sbom-path: ${{ runner.temp }}/sbom/media-inbox-${{ env.VERSION }}.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Bill of materials of the engine image, attested
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.ENGINE_IMAGE }}
+          subject-digest: ${{ steps.push.outputs.engine_digest }}
+          sbom-path: ${{ runner.temp }}/sbom/media-engine-${{ env.VERSION }}.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests
+          path: ${{ runner.temp }}/digests/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Sign out of the registry
+        if: ${{ always() }}
+        run: docker logout ghcr.io
+
+  release:
+    name: GitHub release
+    needs: [meta, assets, publish]
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: digests
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-meta
+          path: ${{ runner.temp }}/meta
+      - name: Release notes
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          python3 -B scripts/release.py notes --meta "$RUNNER_TEMP/meta/meta.txt" \
+            --digests "$RUNNER_TEMP/dist/digests.txt" --contracts "$RUNNER_TEMP/meta/contracts.json" \
+            --schema "$RUNNER_TEMP/meta/schema.json" --changelog "$RUNNER_TEMP/meta/changelog.md" \
+            --workflow-ref "$WORKFLOW_REF" --out "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      - name: Every required asset is present
+        run: python3 -B scripts/release.py check --dir "$RUNNER_TEMP/dist" --version "$VERSION"
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=(--verify-tag --title "media-importer $TAG" --notes-file "$RUNNER_TEMP/notes.md")
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release create "$TAG" "${flags[@]}" "$RUNNER_TEMP"/dist/*
