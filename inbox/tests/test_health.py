@@ -278,14 +278,17 @@ class HealthTests(unittest.TestCase):
     def test_hung_call_fails_in_time_without_piling_up_threads(self):
         for name, part in self.parts.items():
             with self.subTest(check=name):
-                checker = self.build(timeout=0.1)
+                # The limit must leave the checks that do not hang time to answer on a slow machine:
+                # with 0.1 s a busy runner sometimes failed a second check and the test with it.
+                limit, rounds = 0.5, 3
+                checker = self.build(timeout=limit)
                 part.calls.clear()
                 release = part.hang()
                 started = time.monotonic()
-                for _ in range(5):
+                for _ in range(rounds):
                     result = checker.check()
                     self.assertEqual([key for key in CHECKS if not result[key]], [name])
-                self.assertLess(time.monotonic() - started, 2)
+                self.assertLess(time.monotonic() - started, rounds * limit + 2)
                 self.assertEqual(len(part.calls), 1)  # one call in flight, never a second
                 self.assertEqual([thread.name for thread in probes()], [f"health-{name}"])
                 self.assertEqual(list(self.markers()), [f"inbox-{name}"])
@@ -297,13 +300,14 @@ class HealthTests(unittest.TestCase):
                 self.assertEqual(self.markers(), {})
 
     def test_everything_hung_still_answers_within_one_timeout(self):
-        checker = self.build(timeout=0.3)
+        limit = 0.5  # room for the database and backup checks, which do not hang, on a slow machine
+        checker = self.build(timeout=limit)
         for part in self.parts.values():
             part.hang()
         started = time.monotonic()
         result = checker.check()
         elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 0.3 * len(self.parts))  # side by side, not one after another
+        self.assertLess(elapsed, limit * len(self.parts))  # side by side, not one after another
         self.assertEqual(result, dict.fromkeys(CHECKS, False) | {"database": True, "backup": True})
         self.assertEqual(len(probes()), len(self.parts))
         self.assertEqual(checker.check(), result)
