@@ -57,20 +57,47 @@ pass on every update.
 **Test.** `inbox/tests/test_security.py` (`test_dials_only_vetted_addresses`,
 `test_dns_change_between_hops`).
 
-## 4. No URL or provider text in state, logs or replies
+## 4. No URL or provider text in state, logs or replies; a normalised title for the owner alone
 
-**Rule.** Errors, stored state, log lines and API replies carry fixed codes only. A direct link is stored
-only encrypted; a provider job stores only numbers.
+**Rule.** Errors and log lines carry fixed codes, never a link, a name or the provider's text. No reply
+carries a link, and only the owner's replies carry names (below). A direct link is stored only
+encrypted; a provider job stores its item and file numbers. The only names stored in the clear are the
+title typed at submission and, when `IMPORT_AUTO_ACCEPT=true`, the provider's file label written over it
+(both `jobs.title_hint`), and the library paths of a job's planned or placed files (`files.final_path`,
+and `temporary_files.relative` once placed).
+
+Names reach replies to the owner's own session (signed in with the password) alone: the held files of a
+review (`inspect`), the files of a provider item (`torbox/files`), the placed Watch Later paths
+(`cleanup/items`) and, on every job of the job list and the job detail, a `title`. A device, whether it
+uses its token or a session made with it, gets none of them; it never gets the `title` key, not even as
+`null`. The title is the job's library name (the
+file stem of its one video, or the top folder of several), else `title_hint`, else `null`; it is never
+read from the link, its ciphertext, `input_redacted` or `resource_ref`. Before it leaves the server it
+goes through `organise._label`: other brackets become parentheses, a colon ` -`, every control and
+format character (bidirectional overrides included), path separator and other symbol a space, and the
+result is cut to 120 characters at a word boundary. So `://`, `/`, `\` and control sequences cannot be
+sent.
+
+Still forbidden: a title or name in any log line or error, in any reply to a device, and in any column
+or table beyond those above. The title is read from them for each reply and stored nowhere.
 
 **Why.** Download links often carry credentials or signed tokens. Anything that echoes them would leak
-them into the database, its backups, logs or another device's screen.
+them into the database, its backups, logs or another device's screen. A title is what the owner typed or
+the library already shows, but provider labels are text from outside: the alphabet keeps markup, paths
+and hidden direction changes out of the page, and the owner's session keeps them off other devices.
 
 **Example.** A link whose host resolves to a private address fails with `last_error_code =
 'unsafe-source'`; the check itself raises `DestinationError('address')`, never an error that quotes the URL. The HTTP handler's
-default request log is switched off because it would print the request line.
+default request log is switched off because it would print the request line. A stored label
+`Example.Show.S01E05[group]` reaches the owner's list as `Example.Show.S01E05(group)`, and a phone
+listing the same job gets no `title`.
 
 **Test.** `inbox/tests/test_direct.py` (`test_nothing_secret_reaches_state_text_or_errors`) and
-`inbox/tests/test_security.py` (`test_error_never_contains_the_url`).
+`inbox/tests/test_security.py` (`test_error_never_contains_the_url`). For the title,
+`inbox/tests/test_server.py`: `test_titles_go_to_the_owner_session_alone`,
+`test_hostile_stored_titles_come_out_normalised_and_capped`,
+`test_a_job_without_a_title_shows_nothing_of_its_link` and
+`test_a_title_comes_from_the_library_name_then_the_stored_hint`.
 
 ## 5. The engine enforces the size and the ETag
 

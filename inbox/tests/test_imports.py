@@ -7,7 +7,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from media_inbox.cleanup import Cleanup
-from media_inbox.db import Conflict, Queue
+from media_inbox.db import Conflict, Duplicate, Queue
 from media_inbox.imports import File, Imports, partial
 from media_inbox.library import Library, MARKER
 from media_inbox.storage import Storage
@@ -203,3 +203,83 @@ class StuckPlacement(Fixture, unittest.TestCase):
             self.tries(jid, imports.PLACEMENT_TRIES * 2)
         row = self.q.get(jid)
         self.assertEqual((row["state"], row["review_reason"]), ("waiting-library", "placement-held"))
+
+
+class ForgottenImport(Fixture, unittest.TestCase):
+    """The owner removed an imported file by hand and pressed Forget: the same source imports again."""
+
+    SOURCE = "https://files.example.org/forgotten.mkv"
+
+    def imported(self, data=b"feature"):
+        jid = self.q.submit(self.SOURCE, submitter="owner")
+        self.q.transition(jid, "resolving")
+        self.q.transition(jid, "review")
+        (self.root / "review" / jid).mkdir()
+        film = self.file(jid, data=data)
+        self.assertIsNone(self.imports.confirm(jid, [film]))
+        self.imports.run(jid)
+        self.assertEqual(self.q.get(jid)["state"], "imported")
+        return jid, film
+
+    def again(self, data=b"feature", name="film.mkv"):
+        jid = self.q.submit(self.SOURCE, submitter="owner")
+        self.q.transition(jid, "resolving")
+        self.q.transition(jid, "review")
+        (self.root / "review" / jid).mkdir()
+        return jid, self.file(jid, name, data)
+
+    def records(self):
+        with self.q._connection() as db:
+            return db.execute("SELECT job_id, relative, removed IS NULL FROM temporary_files "
+                              "ORDER BY rowid").fetchall()
+
+    def test_a_removed_file_forgotten_by_the_owner_imports_again(self):
+        first, film = self.imported()
+        with self.assertRaises(Duplicate):                 # 409 before Forget
+            self.q.submit(self.SOURCE, submitter="owner")
+        (self.temp / film.target).unlink()                 # removed by other means
+        self.q.forget(first)
+        second, copy = self.again()
+        self.assertIsNone(self.imports.confirm(second, [copy]))
+        self.imports.run(second)
+        self.assertEqual(self.q.get(second)["state"], "imported")
+        self.assertEqual((self.temp / film.target).read_bytes(), b"feature")
+        # The old record gave its path to the new one; the old job is still imported and listed.
+        self.assertEqual([tuple(row) for row in self.records()],
+                         [(first, film.target, 0), (second, film.target, 1)])
+        self.assertEqual(self.q.get(first)["state"], "imported")
+
+    def test_a_forgotten_file_still_in_the_library_is_a_duplicate(self):
+        first, _ = self.imported()
+        self.q.forget(first)
+        second, copy = self.again()
+        self.assertEqual(self.imports.confirm(second, [copy]), "duplicate")
+        edition = self.file(second, data=b"edition")      # other content for the same name
+        self.assertEqual(self.imports.confirm(second, [edition]), "alternate-version")
+        self.assertEqual(self.q.get(second)["state"], "review")
+
+    def test_another_file_at_the_forgotten_path_still_blocks_placement(self):
+        first, film = self.imported()
+        target = self.temp / film.target
+        target.unlink()
+        target.write_bytes(b"the owner's own")             # not the file the inbox placed
+        # A file system may give the new file the deleted one's inode number: make the record say so.
+        with self.q._write() as db:
+            db.execute("UPDATE temporary_files SET device=?, inode=? WHERE job_id=?",
+                       (target.stat().st_dev, target.stat().st_ino, first))
+        self.q.forget(first)
+        second, copy = self.again()
+        self.assertIsNone(self.imports.confirm(second, [copy]))
+        self.imports.run(second)
+        row = self.q.get(second)
+        self.assertEqual((row["state"], row["review_reason"]), ("review", "alternate-version"))
+        self.assertEqual(target.read_bytes(), b"the owner's own")
+        self.assertEqual([tuple(r) for r in self.records()], [(first, film.target, 1)])
+
+    def test_a_record_that_is_not_forgotten_still_counts_when_its_file_is_gone(self):
+        first, film = self.imported()
+        (self.temp / film.target).unlink()
+        with self.q._write() as db:                        # as if the same file came from another source
+            db.execute("UPDATE jobs SET input_sha256='other' WHERE id=?", (first,))
+        second, copy = self.again()
+        self.assertEqual(self.imports.confirm(second, [copy]), "duplicate")

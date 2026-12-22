@@ -135,6 +135,9 @@ const CONTROLS = {
 };
 // Review reasons the server gives without a snapshot of the files (Queue.review_dispatch).
 const SET_ASIDE = ["dispatch-refused"];
+// The states in which the server lets the owner forget a job (POST jobs/<id>/forget): its source may then
+// be added again. Not offered again once the job is "forgotten". test_page.py checks this too.
+const FORGET = ["imported"];
 const unchecked = job => ["review", "quarantine"].includes(job.state) &&
   (!job.review_reason || SET_ASIDE.includes(job.review_reason));
 const allowed = (action, job) => CONTROLS[action].includes(job.state) || (action === "cancel" && unchecked(job));
@@ -401,7 +404,12 @@ function explain(parent, job) {
 }
 function card(job) {
   const box = node($("jobs"), "article");
-  node(box, "h3", `${job.category_hint || "auto"} · ${job.provider} · ${stateLabel(job.state)}`);
+  const line = `${job.category_hint || "auto"} · ${job.provider} · ${stateLabel(job.state)}`;
+  // The server sends a title to the owner alone. It is text, never markup; without one the line leads.
+  if (typeof job.title === "string" && job.title) {
+    node(box, "h3", job.title);
+    node(box, "p", line);
+  } else node(box, "h3", line);
   if (job.expected_size) {
     const progress = node(box, "progress");
     progress.setAttribute("aria-label", "Downloaded");
@@ -411,6 +419,7 @@ function card(job) {
     node(box, "p", `${size(done)} of ${size(job.expected_size)}`);
   }
   explain(box, job);
+  if (job.forgotten) node(box, "p", "Forgotten. The same link can be added again.");
   if (job.next_attempt_at) node(box, "p", `Next attempt: ${new Date(job.next_attempt_at*1000).toLocaleString()}`);
   const actions = node(box, "div");
   actions.className = "actions";
@@ -423,6 +432,11 @@ function card(job) {
     }, true);
   if (owner && ["review","quarantine"].includes(job.state) && !unchecked(job)) button(actions, "Inspect", () => inspect(job));
   if (owner && job.state === "pending-selection") button(actions, "Choose file", () => choose(job));
+  if (owner && FORGET.includes(job.state) && !job.forgotten)
+    button(actions, "Forget", () => {
+      if (confirm("Forget this download? The file stays in the library. The same link can then be added again."))
+        return changed(`jobs/${job.id}/forget`);
+    });
 }
 let revision = 0;
 async function refresh() {

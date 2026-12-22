@@ -78,11 +78,14 @@ const singleDigest = createHash("sha256").update("Single S03E04.mkv").digest("he
 // Rows the bodiless match lookup returns, set per check: one exact name, or the same name twice.
 let matchFiles = [];
 // The queue the page lists. The first button a device sees is B's pause.
-const jobList = [{id:"A", state:"review", provider:"direct", review_reason:"title"},
+// Titles go to the owner only (the fixture drops them for a device): none, the longest the server sends as
+// one unbroken word, and markup that must show as text.
+const longTitle = "Long".repeat(30);
+const jobList = [{id:"A", state:"review", provider:"direct", review_reason:"title", title:null},
   {id:"C", state:"review", provider:"direct", review_reason:"no-video"},
-  {id:"B", state:"downloading", expected_size:1000, bytes_done:510, provider:"direct"},
-  {id:"D", state:"downloading", expected_size:40 * 2**30, bytes_done:1536, provider:"torbox"},
-  {id:"E", state:"imported", expected_size:734003200, bytes_done:0, provider:"direct"}];
+  {id:"B", state:"downloading", expected_size:1000, bytes_done:510, provider:"direct", title:longTitle},
+  {id:"D", state:"downloading", expected_size:40 * 2**30, bytes_done:1536, provider:"torbox", title:"North Wind (2012)"},
+  {id:"E", state:"imported", expected_size:734003200, bytes_done:0, provider:"direct", title:"<b>Quiet</b> Harbor"}];
 async function fixture({requestId, request}) {
   const url = new URL(request.url);
   assert.equal(url.origin, origin);
@@ -123,12 +126,19 @@ async function fixture({requestId, request}) {
           else if (jobStatus !== 201) data = jobReply;
         }
         else if (!name) responseCode = 401;
-        else data = {jobs:jobList};
+        else data = {jobs:name === "owner" ? jobList : jobList.map(({title, ...job}) => job)};
         break;
       case "/api/v1/jobs/A/inspect": data = {items:[{name:hostile, role:"video", size:5 * 2**30 + 2**29}]}; break;
       case "/api/v1/jobs/C/inspect": data = {items:[{name:"media.unknown", role:"unknown", size:500, confirm:"discard"}]}; break;
       case "/api/v1/jobs/B/pause": responseCode = 202; break;
       case `/api/v1/jobs/${path.split("/")[4]}/cancel`: responseCode = 202; break;
+      case `/api/v1/jobs/${path.split("/")[4]}/forget`: {
+        const job = jobList.find(entry => entry.id === path.split("/")[4]);
+        if (name !== "owner" || request.method !== "POST" || request.hasPostData || job?.state !== "imported" || job.forgotten) {
+          errors.push("forget sent where the server refuses it"); responseCode = 409;
+        } else { job.forgotten = true; data = {id:job.id, state:"imported", forgotten:true}; }
+        break;
+      }
       case "/api/v1/healthz": responseCode = 503; data = {ready:false, reasons:["egress", "unknown-check"]}; break;
       case "/api/v1/status": data = {imports:{paused:false}, limits}; break;
       case "/api/v1/settings/limits": limits = JSON.parse(request.postData); break;
@@ -281,6 +291,20 @@ try {
   assert.ok((await cardText("B")).includes("510 bytes of 1000 bytes"));
   assert.ok((await cardText("D")).includes("1.5 KiB of 40.0 GiB"));
   assert.ok((await cardText("E")).includes("700 MiB of 700 MiB"));
+  const buttons = id => js(`[...$("jobs").children[${jobList.findIndex(job => job.id === id)}].querySelectorAll("button")].map(b => b.textContent)`);
+  assert.deepEqual(await buttons("E"), ["Forget"]);
+  // A title leads its card as text, with the usual line beneath it; a card without one looks as before.
+  const heads = () => js(`[...$("jobs").children].map(a => [a.querySelector("h3").textContent,
+    a.querySelector("h3").nextElementSibling.tagName, a.querySelector("h3").nextElementSibling.textContent])`);
+  assert.deepEqual((await heads()).map(([head, , text], n) => jobList[n].title ? [head, text] : [head]), [
+    ["auto · direct · Needs a check"], ["auto · direct · Needs a check"],
+    [longTitle, "auto · direct · Downloading"], ["North Wind (2012)", "auto · torbox · Downloading"],
+    ["<b>Quiet</b> Harbor", "auto · direct · In the library"]]);
+  assert.equal(await js(`$("jobs").querySelectorAll("b").length`), 0);
+  // The longest title wraps inside its card at 360 px; the card's controls stay on screen.
+  assert.equal(await js(`(() => { const card = $("jobs").children[2], head = card.querySelector("h3").getBoundingClientRect();
+    const box = card.getBoundingClientRect(), pause = card.querySelector("button").getBoundingClientRect();
+    return head.height > 30 && head.right <= box.right && pause.right <= 360 && pause.left >= 0; })()`), true);
   assert.equal(await js(`/NaN|MiB of 0|undefined/.test($("jobs").textContent)`), false);
   // Every state the page knows, plus codes it does not know: labels in plain words, codes kept as small text.
   const states = await js(`Object.keys(STATES)`);
@@ -290,6 +314,7 @@ try {
     {id:"R1", state:"review", provider:"direct", review_reason:"sample"},
     {id:"D1", state:"review", provider:"direct", review_reason:"dispatch-refused"},
     {id:"P1", state:"review", provider:"direct", review_reason:"placement-failed"},
+    {id:"G1", state:"imported", provider:"direct", forgotten:true},
     {id:"U1", state:"teleporting", provider:"direct", last_error_code:"cosmic-ray"},
     {id:"U2", state:"failed", provider:"direct", last_error_code:"constructor"});
   await js(`$("refresh").click()`);
@@ -323,7 +348,9 @@ try {
     ...({downloading:["Pause"], paused:["Resume"], failed:["Retry"]}[job.state] ?? []),
     ...(cancellable.includes(job.state) || setAside(job) ? ["Cancel"] : []),
     ...(held(job) && !setAside(job) ? ["Inspect"] : []),
-    ...(job.state === "pending-selection" ? ["Choose file"] : [])], `${job.id} ${job.state}`));
+    ...(job.state === "pending-selection" ? ["Choose file"] : []),
+    ...(job.state === "imported" && !job.forgotten ? ["Forget"] : [])], `${job.id} ${job.state}`));
+  assert.ok((await cardText("G1")).includes("Forgotten. The same link can be added again."));
   assert.deepEqual(["D1", "P1"].map(id => offers[jobList.findIndex(job => job.id === id)]), [["Cancel"], ["Inspect"]]);
   assert.ok((await cardText("D1")).includes("set aside before its files could be checked"));
   for (const [state, reason] of [["resolving"], ["link-expired"], ["review"], ["review", "dispatch-refused"]]) {
@@ -337,6 +364,21 @@ try {
     assert.equal(sent.method, "POST");
     assert.ok(!sent.hasPostData, state);
   }
+  // Forget: one confirmation in plain words; nothing is sent without it, and afterwards the card says so.
+  const importedCard = "S" + states.indexOf("imported");
+  const forgets = () => requests.filter(r => r.url.endsWith("/forget"));
+  const pressForget = `[...$("jobs").children[${jobList.findIndex(job => job.id === importedCard)}].querySelectorAll("button")]
+    .find(b => b.textContent === "Forget").click()`;
+  await js(`window.confirm = text => { window.asked = text; return false; }; ${pressForget}`);
+  assert.equal(await js(`window.asked`),
+    "Forget this download? The file stays in the library. The same link can then be added again.");
+  assert.equal(forgets().length, 0);
+  await js(`window.confirm = () => true; $("notice").textContent = ""; ${pressForget}`);
+  await until(`$("notice").textContent === "Request accepted."`);
+  assert.deepEqual(forgets().map(r => [r.url, r.method, Boolean(r.hasPostData)]),
+    [[`${origin}/api/v1/jobs/${importedCard}/forget`, "POST", false]]);
+  assert.ok((await cardText(importedCard)).includes("Forgotten. The same link can be added again."));
+  assert.deepEqual(await buttons(importedCard), []);
   assert.ok((await cardText("S" + states.indexOf("review"))).includes("set aside before its files could be checked"));
   assert.deepEqual(await js(`[...$("filter").options].map(o => [o.value, o.textContent])`),
     [["", "Latest 100"], ...["review","quarantine","pending-selection","failed","downloading","imported"]
@@ -572,6 +614,9 @@ try {
   await js(`$("access").value="token"; $("secret").value="CANARY-device"; $("login").requestSubmit()`);
   await until(`$("jobs").children.length === ${jobList.length}`);
   assert.equal(await js(`$("owner").hidden && !$("jobs").textContent.includes("Inspect")`), true);
+  assert.deepEqual(await buttons("E"), []);
+  assert.deepEqual((await heads()).map(([head]) => head), ["auto · direct · Needs a check", "auto · direct · Needs a check",
+    "auto · direct · Downloading", "auto · torbox · Downloading", "auto · direct · In the library"]);
   await hosted("phone");
   await js(`document.querySelector("[data-tab=add]").click(); $("kind").value="stream"; source();
             $("paste").value=${JSON.stringify(wrapper)}; $("send").click()`);
