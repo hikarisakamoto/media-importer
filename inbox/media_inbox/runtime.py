@@ -48,8 +48,8 @@ def _resolve(host, port):
 
 
 def assemble(settings, root, state, *, api=None, relay=None):
-    enabled_provider = settings.torbox_auth in ("query", "bearer")
-    if (settings.torbox_auth not in ("disabled", "query", "bearer")
+    enabled_provider = settings.torbox_auth == "query"
+    if (settings.torbox_auth not in ("disabled", "query")
             or enabled_provider != (api is not None) or enabled_provider != (relay is not None)):
         raise ConfigError("TORBOX_AUTH")
     if settings.jellyfin_notify:

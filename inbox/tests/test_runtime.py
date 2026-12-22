@@ -17,7 +17,6 @@ from media_inbox.settings import ConfigError, Settings
 from media_inbox.torbox import TorBox
 
 KEY = "synthetic-only-fixture-key"
-MODES = ("query", "bearer")
 
 
 class Server:
@@ -145,12 +144,11 @@ class ProviderAssembly(unittest.TestCase):
         self.assertEqual(list(self.state.iterdir()), [])  # refused before any state is opened
         self.untouched()
 
-    def test_an_enabled_mode_requires_both_objects(self):
-        for auth in MODES:
-            for injected in ({}, {"api": self.api}, {"relay": self.relay},
-                             {"api": self.api, "relay": None}, {"api": None, "relay": self.relay}):
-                with self.subTest(auth=auth, given=sorted(injected)):
-                    self.refused(ConfigError, auth, **injected)
+    def test_the_enabled_mode_requires_both_objects(self):
+        for injected in ({}, {"api": self.api}, {"relay": self.relay},
+                         {"api": self.api, "relay": None}, {"api": None, "relay": self.relay}):
+            with self.subTest(given=sorted(injected)):
+                self.refused(ConfigError, "query", **injected)
 
     def test_the_disabled_mode_refuses_any_object(self):
         for injected in ({"api": self.api}, {"relay": self.relay}, {"api": self.api, "relay": self.relay}):
@@ -160,28 +158,25 @@ class ProviderAssembly(unittest.TestCase):
         self.assertIsNone(jobs.torbox)
         self.assertIsNone(jobs.providers.torbox)
 
-    def test_an_enabled_mode_requires_a_valid_provider_key(self):
+    def test_the_enabled_mode_requires_a_valid_provider_key(self):
         for text in ("", "[torbox]\n", '[torbox]\napi_key = "short"', '[torbox]\napi_key = "<api-key>"',
                      '[torbox]\napi_key = ""', "[torbox]\napi_key = 7", None):
             if text is None:
                 (self.root / "providers").unlink()
             else:
                 self.providers(text)
-            for auth in MODES:
-                with self.subTest(auth=auth, providers=text):
-                    self.refused(ProviderError, auth, api=self.api, relay=self.relay)
+            with self.subTest(providers=text):
+                self.refused(ProviderError, "query", api=self.api, relay=self.relay)
 
     def test_both_objects_reach_the_provider_worker_unchanged(self):
-        for auth in MODES:
-            with self.subTest(auth=auth):
-                jobs, _ = self.assemble(auth, api=self.api, relay=self.relay)
-                worker = jobs.torbox
-                self.assertIsInstance(worker, TorBox)
-                self.assertIs(worker.api, self.api)
-                self.assertIs(worker.relay, self.relay)
-                self.assertIs(worker.driver, jobs.driver)
-                self.assertIs(worker.inputs, jobs.inputs)
-                self.assertEqual(worker.settings.torbox_auth, auth)
-                self.assertEqual(Path(worker.secret), self.root / "providers")
-                self.assertIsNotNone(jobs.providers.torbox)
-                self.untouched()  # assembling calls neither the provider nor the relay
+        jobs, _ = self.assemble("query", api=self.api, relay=self.relay)
+        worker = jobs.torbox
+        self.assertIsInstance(worker, TorBox)
+        self.assertIs(worker.api, self.api)
+        self.assertIs(worker.relay, self.relay)
+        self.assertIs(worker.driver, jobs.driver)
+        self.assertIs(worker.inputs, jobs.inputs)
+        self.assertEqual(worker.settings.torbox_auth, "query")
+        self.assertEqual(Path(worker.secret), self.root / "providers")
+        self.assertIsNotNone(jobs.providers.torbox)
+        self.untouched()  # assembling calls neither the provider nor the relay

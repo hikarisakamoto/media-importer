@@ -59,6 +59,8 @@ class SettingsTests(unittest.TestCase):
             ("MAX_QUEUE", "0"),
             ("ALLOWED_PORTS", "443,65536"),
             ("ALLOWED_PORTS", "443,"),
+            ("TORBOX_AUTH", "bearer"),
+            ("TORBOX_AUTH", "Query"),
         ]:
             with self.subTest(key=key, value=value):
                 with self.assertRaisesRegex(ConfigError, f"^{key}$"):
@@ -123,6 +125,16 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, "MAX_QUEUE\n")
+
+    def test_cli_refuses_a_provider_mode_without_a_transport(self):
+        # Only "query" has an API transport; "bearer" must fail here, not later at --serve.
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "media_inbox", "--check-config"],
+            env=ENV | {"TORBOX_AUTH": "bearer", "TORBOX_LIFETIME_SECONDS": "600",
+                       "RELAY_BIND": "10.90.1.3", "RELAY_PEER": "10.90.1.2"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", "TORBOX_AUTH\n"))
 
     def test_cli_names_a_missing_relay_address(self):
         result = subprocess.run(

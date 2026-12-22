@@ -33,7 +33,7 @@ that is missing or invalid, never its value, and then exits with status 1. `INBO
 | `ARIA2_RPC_PORT` | Port of that endpoint, 1 to 65535. | `6800` | never |
 | `BACKUP_SLOT_UTC` | Daily time, `HH:MM` in UTC, of the database copy in `/state/backup`. | `03:30` | never |
 | `BACKUP_GRACE_SECONDS` | Seconds after the slot within which the copy counts as on time, 1 to 86400. Until then the health check still accepts the previous day's copy. | `600` | never |
-| `TORBOX_AUTH` | `disabled` turns the TorBox provider off. `query` turns it on, with its API transport and the relay. `bearer` passes `--check-config` but `--serve` refuses it. | `disabled` | never |
+| `TORBOX_AUTH` | `disabled` turns the TorBox provider off. `query` turns it on, with its API transport and the relay. No other value is accepted. | `disabled` | never |
 | `TORBOX_LIFETIME_SECONDS` | How long, in seconds, a TorBox download granted through the relay stays valid, 1 to 86400. | none | the provider is enabled |
 | `TORBOX_SPLITS` | Connections per TorBox download, 1 to 4. The relay serves at most four streams in all. | `1` | never |
 | `RELAY_BIND` | IPv4 address the relay listens on (port 6801): the inbox's address on the network it shares with the engine. Same rules as `INBOX_GATEWAY`. | none | the provider is enabled |
@@ -74,4 +74,6 @@ container runs as:
   used fixed addresses; set them to the inbox's and the engine's addresses on their shared network.
 - `ARIA2_RPC_HOST`, `ARIA2_RPC_PORT`, `BACKUP_SLOT_UTC` and `BACKUP_GRACE_SECONDS` are new. Their
   defaults are the values earlier builds used, so nothing changes if they are left out.
+- `TORBOX_AUTH=bearer` is refused when the settings are read, so `--check-config` names it. Earlier
+  builds accepted it there and refused it only at `--serve`. Use `query` or `disabled`.
 - Backup file names (`inbox-<date>.sqlite`), marker file names and the marker lines are unchanged.

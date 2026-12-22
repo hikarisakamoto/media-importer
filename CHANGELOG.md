@@ -26,6 +26,11 @@ There are no released images yet.
   `MEDIA_INBOX_IMAGE_TESTS=1`. The image carries OCI labels; `version`, `revision`, `source` and
   `licenses` come from build arguments.
 
+### Removed
+
+- `TORBOX_AUTH=bearer`. No transport existed for it, so the service refused to start with it. It is now
+  refused when the settings are read, and `--check-config` names it. Use `query` or `disabled`.
+
 ### Added
 
 - Documentation: architecture, invariants, HTTP interface, configuration, share targets and contracts in

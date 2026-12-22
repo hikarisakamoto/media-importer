@@ -93,7 +93,7 @@ class Settings:
 
         budget = positive("MEDIA_DOWNLOADS_MAX_GIB", env.get("MEDIA_DOWNLOADS_MAX_GIB", "150"))
         auth = env.get("TORBOX_AUTH", "disabled")
-        if auth not in {"disabled", "bearer", "query"}:
+        if auth not in {"disabled", "query"}:
             raise ConfigError("TORBOX_AUTH")
         lifetime = (positive("TORBOX_LIFETIME_SECONDS", env.get("TORBOX_LIFETIME_SECONDS", ""), 86400)
                     if auth != "disabled" else 0)

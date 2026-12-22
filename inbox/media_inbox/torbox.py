@@ -63,7 +63,8 @@ class TorBox(Direct):
     def _call(self, jid, account, endpoint, params, *, web=False):
         self._allowed(jid)
         headers = account.headers()
-        if endpoint == "requestdl" and self.settings.torbox_auth == "query":
+        if endpoint == "requestdl":
+            # The transport takes the key for requestdl only as a query parameter.
             params["token"] = account.api_key.reveal()
             headers = {}
         group = "webdl" if web else "torrents"
@@ -92,7 +93,7 @@ class TorBox(Direct):
         return body.get("data")
 
     def _account(self):
-        if self.api is None or self.settings.torbox_auth not in {"bearer", "query"}:
+        if self.api is None or self.settings.torbox_auth != "query":
             raise Held
         try:
             return providers.load(self.secret).require_torbox()
