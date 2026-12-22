@@ -129,7 +129,7 @@ async function fixture({requestId, request}) {
       case "/api/v1/jobs/C/inspect": data = {items:[{name:"media.unknown", role:"unknown", size:500, confirm:"discard"}]}; break;
       case "/api/v1/jobs/B/pause": responseCode = 202; break;
       case `/api/v1/jobs/${path.split("/")[4]}/cancel`: responseCode = 202; break;
-      case "/api/v1/healthz": responseCode = 503; data = {ready:false, reasons:["egress"]}; break;
+      case "/api/v1/healthz": responseCode = 503; data = {ready:false, reasons:["egress", "unknown-check"]}; break;
       case "/api/v1/status": data = {imports:{paused:false}, limits}; break;
       case "/api/v1/settings/limits": limits = JSON.parse(request.postData); break;
       case "/api/v1/devices": data = request.method === "GET" ? {devices:[]} : {token:"CANARY-issued"}; break;
@@ -192,6 +192,8 @@ try {
   assert.deepEqual(await js(`[${setupOffered}, $("access").value]`), [false, "password"]);
   await js(`$("secret").value="CANARY-password"; $("login").requestSubmit()`);
   await until(`$("alert").textContent.includes("egress")`);
+  assert.equal(await js(`$("alert").textContent`),
+    "Needs attention: network filter (egress), unknown-check. Downloads may wait until the owner fixes it.");
   assert.equal(await js(`document.querySelector("progress").value`), 510);
   // Sizes: one function, unit by magnitude, a dash when the size is unknown.
   for (const [bytes, text] of [[0, "0 bytes"], [1, "1 byte"], [1023, "1023 bytes"], [1024, "1.0 KiB"],

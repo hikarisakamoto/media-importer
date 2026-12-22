@@ -106,6 +106,16 @@ const REFUSALS = {
   "provider-key-exposed": "TorBox sent a link that showed the account key, so it was not used. Ask the owner.",
   "provider-unavailable": "TorBox could not be reached. Try again later."
 };
+// Health checks that are not passing (the "reasons" of /api/v1/healthz), named for the person who reads them.
+const CHECKS = {
+  "database": "queue database",
+  "aria2": "download engine",
+  "egress": "network filter",
+  "library": "library disk",
+  "storage": "download disk",
+  "backup": "nightly backup",
+  "configured": "health checks not set up"
+};
 // The states in which the server accepts each job control the page offers: its own table of controls,
 // less the states where it then refuses one. It refuses to cancel "verifying" always and
 // "waiting-library" because the job's library plan is already written. A review or quarantine held for
@@ -533,7 +543,9 @@ async function start() {
 }
 async function health() {
   const info = await api("healthz");
-  $("alert").textContent = info.ready ? "" : "Needs attention: " + info.reasons.join(", ");
+  $("alert").textContent = info.ready ? "" : "Needs attention: " +
+    info.reasons.map(code => entry(CHECKS, code) ? `${CHECKS[code]} (${code})` : code).join(", ") +
+    ". Downloads may wait until the owner fixes it.";
 }
 bind($("login"), "submit", async () => {
   const field = $("access").value;

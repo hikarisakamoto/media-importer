@@ -83,3 +83,4 @@ There are no released images yet.
   whether someone is watching them, instead of a removal notice under every file. "First setup" leaves the
   sign-in choices for the rest of the visit once an owner exists: after a setup, after the server refuses
   one (with a sentence saying why), or after any sign-in.
+- The page names failing health checks in plain words, each with its code ("network filter (egress)").

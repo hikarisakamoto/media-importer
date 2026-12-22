@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from media_inbox import db, inventory, server
+from media_inbox import db, health, inventory, server
 
 PACKAGE = Path(db.__file__).resolve().parent
 PAGE = (PACKAGE / "inbox.js").read_text(encoding="utf-8")
@@ -136,6 +136,10 @@ def offered(controls, action, state, reason):
 
 
 class PageTables(unittest.TestCase):
+    def test_every_health_check_has_a_name(self):
+        # Jobs.handle answers {"configured": False} when no health checker is wired.
+        self.assertEqual(set(table("CHECKS")), set(health.CHECKS) | {"configured"})
+
     def test_controls_match_the_server_table(self):
         controls = {action: set(states) for action, states in table("CONTROLS").items()}
         routed = re.search(r"\(([a-z|]+)\)\)\?$", server.JOB.pattern)[1].split("|")
