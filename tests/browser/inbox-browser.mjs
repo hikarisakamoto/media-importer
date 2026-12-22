@@ -129,6 +129,13 @@ async function fixture({requestId, request}) {
       case "/api/v1/jobs/C/inspect": data = {items:[{name:"media.unknown", role:"unknown", size:500, confirm:"discard"}]}; break;
       case "/api/v1/jobs/B/pause": responseCode = 202; break;
       case `/api/v1/jobs/${path.split("/")[4]}/cancel`: responseCode = 202; break;
+      case `/api/v1/jobs/${path.split("/")[4]}/forget`: {
+        const job = jobList.find(entry => entry.id === path.split("/")[4]);
+        if (name !== "owner" || request.method !== "POST" || request.hasPostData || job?.state !== "imported" || job.forgotten) {
+          errors.push("forget sent where the server refuses it"); responseCode = 409;
+        } else { job.forgotten = true; data = {id:job.id, state:"imported", forgotten:true}; }
+        break;
+      }
       case "/api/v1/healthz": responseCode = 503; data = {ready:false, reasons:["egress", "unknown-check"]}; break;
       case "/api/v1/status": data = {imports:{paused:false}, limits}; break;
       case "/api/v1/settings/limits": limits = JSON.parse(request.postData); break;
@@ -281,6 +288,8 @@ try {
   assert.ok((await cardText("B")).includes("510 bytes of 1000 bytes"));
   assert.ok((await cardText("D")).includes("1.5 KiB of 40.0 GiB"));
   assert.ok((await cardText("E")).includes("700 MiB of 700 MiB"));
+  const buttons = id => js(`[...$("jobs").children[${jobList.findIndex(job => job.id === id)}].querySelectorAll("button")].map(b => b.textContent)`);
+  assert.deepEqual(await buttons("E"), ["Forget"]);
   assert.equal(await js(`/NaN|MiB of 0|undefined/.test($("jobs").textContent)`), false);
   // Every state the page knows, plus codes it does not know: labels in plain words, codes kept as small text.
   const states = await js(`Object.keys(STATES)`);
@@ -290,6 +299,7 @@ try {
     {id:"R1", state:"review", provider:"direct", review_reason:"sample"},
     {id:"D1", state:"review", provider:"direct", review_reason:"dispatch-refused"},
     {id:"P1", state:"review", provider:"direct", review_reason:"placement-failed"},
+    {id:"G1", state:"imported", provider:"direct", forgotten:true},
     {id:"U1", state:"teleporting", provider:"direct", last_error_code:"cosmic-ray"},
     {id:"U2", state:"failed", provider:"direct", last_error_code:"constructor"});
   await js(`$("refresh").click()`);
@@ -323,7 +333,9 @@ try {
     ...({downloading:["Pause"], paused:["Resume"], failed:["Retry"]}[job.state] ?? []),
     ...(cancellable.includes(job.state) || setAside(job) ? ["Cancel"] : []),
     ...(held(job) && !setAside(job) ? ["Inspect"] : []),
-    ...(job.state === "pending-selection" ? ["Choose file"] : [])], `${job.id} ${job.state}`));
+    ...(job.state === "pending-selection" ? ["Choose file"] : []),
+    ...(job.state === "imported" && !job.forgotten ? ["Forget"] : [])], `${job.id} ${job.state}`));
+  assert.ok((await cardText("G1")).includes("Forgotten. The same link can be added again."));
   assert.deepEqual(["D1", "P1"].map(id => offers[jobList.findIndex(job => job.id === id)]), [["Cancel"], ["Inspect"]]);
   assert.ok((await cardText("D1")).includes("set aside before its files could be checked"));
   for (const [state, reason] of [["resolving"], ["link-expired"], ["review"], ["review", "dispatch-refused"]]) {
@@ -337,6 +349,21 @@ try {
     assert.equal(sent.method, "POST");
     assert.ok(!sent.hasPostData, state);
   }
+  // Forget: one confirmation in plain words; nothing is sent without it, and afterwards the card says so.
+  const importedCard = "S" + states.indexOf("imported");
+  const forgets = () => requests.filter(r => r.url.endsWith("/forget"));
+  const pressForget = `[...$("jobs").children[${jobList.findIndex(job => job.id === importedCard)}].querySelectorAll("button")]
+    .find(b => b.textContent === "Forget").click()`;
+  await js(`window.confirm = text => { window.asked = text; return false; }; ${pressForget}`);
+  assert.equal(await js(`window.asked`),
+    "Forget this download? The file stays in the library. The same link can then be added again.");
+  assert.equal(forgets().length, 0);
+  await js(`window.confirm = () => true; $("notice").textContent = ""; ${pressForget}`);
+  await until(`$("notice").textContent === "Request accepted."`);
+  assert.deepEqual(forgets().map(r => [r.url, r.method, Boolean(r.hasPostData)]),
+    [[`${origin}/api/v1/jobs/${importedCard}/forget`, "POST", false]]);
+  assert.ok((await cardText(importedCard)).includes("Forgotten. The same link can be added again."));
+  assert.deepEqual(await buttons(importedCard), []);
   assert.ok((await cardText("S" + states.indexOf("review"))).includes("set aside before its files could be checked"));
   assert.deepEqual(await js(`[...$("filter").options].map(o => [o.value, o.textContent])`),
     [["", "Latest 100"], ...["review","quarantine","pending-selection","failed","downloading","imported"]
@@ -572,6 +599,7 @@ try {
   await js(`$("access").value="token"; $("secret").value="CANARY-device"; $("login").requestSubmit()`);
   await until(`$("jobs").children.length === ${jobList.length}`);
   assert.equal(await js(`$("owner").hidden && !$("jobs").textContent.includes("Inspect")`), true);
+  assert.deepEqual(await buttons("E"), []);
   await hosted("phone");
   await js(`document.querySelector("[data-tab=add]").click(); $("kind").value="stream"; source();
             $("paste").value=${JSON.stringify(wrapper)}; $("send").click()`);

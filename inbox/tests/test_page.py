@@ -237,6 +237,31 @@ class PageTables(unittest.TestCase):
                         organiser.held(job)
                     queue.request_control(job, "cancel")
 
+    def test_forget_is_offered_where_the_server_accepts_it_and_not_twice(self):
+        # inbox.js offers Forget to the owner when the job's state is in FORGET and the server does not
+        # report it "forgotten". The route is the server's own, and so is the flag it lists.
+        self.assertTrue(server.FORGET.fullmatch("/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/forget"))
+        forget = set(table("FORGET"))
+        with tempfile.TemporaryDirectory() as folder:
+            queue = db.Queue(Path(folder) / "inbox.sqlite")
+            auth = SimpleNamespace(authorize=lambda request, action: "owner")
+            api = server.Jobs(auth, SimpleNamespace(queue=queue), None, None)
+
+            def listed(job):
+                status, body = api.handle(None, "GET", "/api/v1/jobs/" + job)
+                self.assertEqual(status, 200)
+                return body["forgotten"]
+
+            for state in sorted(db.STATES):
+                job = queue.submit(f"example-forget-{state}", submitter="test")
+                with queue._write() as conn:
+                    conn.execute("UPDATE jobs SET state=? WHERE id=?", (state, job))
+                with self.subTest(state=state):
+                    self.assertFalse(listed(job))
+                    status, _ = api.handle(None, "POST", f"/api/v1/jobs/{job}/forget")
+                    self.assertEqual(state in forget, status == 200)
+                    self.assertEqual(listed(job), status == 200)  # forgotten: the page offers it no more
+
     def test_every_state_has_a_label(self):
         states = table("STATES")
         self.assertEqual(set(states), set(db.STATES))
