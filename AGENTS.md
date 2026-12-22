@@ -25,7 +25,8 @@ Every coding agent working in this repository follows this file. `CLAUDE.md` onl
   ciphertext, backup and marker file names) are part of the schema.
 - A new setting goes in `inbox/media_inbox/settings.py`, [docs/configuration.md](docs/configuration.md) and
   `examples/compose/inbox.env.example` together.
-- Errors, logs and replies carry fixed codes, never a URL or provider text.
+- Errors and logs carry fixed codes, never a URL or a name; replies never carry a URL, and carry a
+  name only to the owner (`docs/invariants.md`, rule 4).
 
 ## Running the tests
 

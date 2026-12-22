@@ -40,7 +40,7 @@ There is one **owner** and any number of **devices**.
   (exactly `PUBLIC_ORIGIN`). Requests with a bearer token need no `Origin`.
 - Devices may: submit, list, see details, pause, resume, retry, cancel, read the status. The owner may do
   all of that, and also fix and release reviewed jobs, change limits, hold imports, manage devices, use the
-  removal routes and the provider routes.
+  removal routes (forgetting an imported job among them) and the provider routes.
 - Sessions last 30 days from sign-in. A `401` reply to a request that sent a cookie also clears the cookie.
 
 In the examples, `$TOKEN` holds a device token and `cookies.txt` holds an owner session made with
@@ -224,8 +224,17 @@ curl -s -b cookies.txt -X DELETE https://media.example.test/api/v1/devices/phone
 ## Jobs
 
 A job is shown with these fields: `id`, `state`, `created_at`, `updated_at`, `category_hint`, `provider`,
-`expected_size`, `bytes_done`, `attempts`, `last_error_code`, `next_attempt_at`, `review_reason`. The
-states are listed in [architecture.md](architecture.md#the-queue).
+`expected_size`, `bytes_done`, `attempts`, `last_error_code`, `next_attempt_at`, `review_reason`, and
+`forgotten`: `true` once the job no longer holds its source, because the owner forgot it
+(`POST /api/v1/jobs/<id>/forget`) or its files were removed through the removal routes, otherwise
+`false`. The states are listed in [architecture.md](architecture.md#the-queue).
+
+For the owner's own session alone, a job also has `title`: its name in the library once it has a plan
+or a placed file (the file name without extension for one video, the top folder for several), else the
+title given at submission or the provider's file label stored in its place, else `null`. It is brought
+into the title alphabet (letters, digits, spaces and `_'(),&+.-`; anything else becomes a space or, for
+brackets and colons, a parenthesis or ` -`) and cut to 120 characters. A device, by token or session,
+never gets the field. See [invariants.md](invariants.md), rule 4.
 
 ### `POST /api/v1/jobs`
 
@@ -242,7 +251,9 @@ Optional fields: `category` (`movie`, `series`, `anime`, `documentary`, `video` 
 `title` (up to 200 printable characters, no `://`). Any other field, `auth_profile` included, is refused
 with `422`.
 
-Reply `201 {"id":"<job id>","state":"queued"}`. Also `409 {"duplicate_of":…}`, `429` for the hourly
+Reply `201 {"id":"<job id>","state":"queued"}`. Also `409 {"duplicate_of":…}` while an earlier job for
+the same source exists that is not cancelled and not `forgotten` (an imported job counts until the owner
+forgets it), `429` for the hourly
 limit per caller (`SUBMISSIONS_PER_HOUR`) or a full queue (`MAX_QUEUE`), `422` for anything not accepted,
 with one of the [refusal reasons](#refusal-reasons) as `reason`.
 
@@ -412,6 +423,25 @@ known to be inactive, and the playback check is not connected. The bodies are `{
 ```sh
 curl -s -b cookies.txt https://media.example.test/api/v1/cleanup/select -H 'Content-Type: application/json' \
   -H 'Origin: https://media.example.test' -d '{"job_id":"01JABCDEFGHJKMNPQRSTVWXYZ0","source":"media.mkv"}'
+```
+
+### `POST /api/v1/jobs/<id>/forget`
+
+Owner, no body, needs the `Origin` header; a device, with a token or a session, gets `403`. For a job in
+`imported` whose file the owner removed from the library by other means: the same source may then be
+submitted again. Only the job's `forgotten` mark is set. No file is touched, and the job stays `imported`
+and listed. Reply `200 {"id":"…","state":"imported","forgotten":true}`, also when the job was already
+forgotten, which stores nothing new. Any other state is `409 {"error":"invalid-state"}`, an unknown job
+`404`.
+
+When the same source is imported again, the forgotten job's file still counts as a copy already in the
+library while it is at the path where it was placed: the new job then waits in `review` as `duplicate`
+(same content) or `alternate-version` (same name). Once the file is gone from that path it no longer
+counts, and the new job is placed like any other.
+
+```sh
+curl -s -b cookies.txt -X POST https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/forget \
+  -H 'Origin: https://media.example.test'
 ```
 
 ## Provider

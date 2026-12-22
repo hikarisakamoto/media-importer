@@ -4,7 +4,7 @@ import html
 import json
 import re
 import sqlite3
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qsl
@@ -13,6 +13,7 @@ from .auth import COOKIE, Denied, Request, _cookie
 from .db import Admission, Capacity, Conflict, Duplicate, STATES
 from .direct import Held, Rejected, Retry
 from .inputs import Resubmit, torbox_ref
+from .organise import _label
 from .providers import ProviderError
 from .rpc import RpcError
 from .security import DestinationError, parse, system_resolve, vet
@@ -24,6 +25,7 @@ PUBLIC = ("id,state,created_at,updated_at,category_hint,provider,expected_size,b
           "last_error_code,next_attempt_at,review_reason")
 REVIEW = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})/(fix|release|inspect|discard)")
 JOB = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})(?:/(pause|resume|retry|cancel))?")
+FORGET = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})/forget")
 DEVICE = re.compile(r"/api/v1/devices/([a-z0-9][a-z0-9_-]{0,62})(/rotate)?")
 ASSETS = {"/": ("index.html", "text/html"), "/inbox.js": ("inbox.js", "text/javascript"),
           "/stream.js": ("stream.js", "text/javascript"),
@@ -105,6 +107,43 @@ def _body(stream, length):
         return data
     except (ValueError, RecursionError):
         raise Denied(400) from None
+
+
+def _shown(row, titles=None):
+    """A job as the API shows it: the PUBLIC columns, whether its source may be submitted again, and,
+    only when `titles` is given (the owner's own session), its title."""
+    job = dict(row)
+    job["forgotten"] = bool(job.pop("cleared"))
+    del job["title_hint"]
+    if titles is not None:
+        job["title"] = titles[job["id"]]
+    return job
+
+
+def _title(paths, hint):
+    """The first usable of: the job's name in the library, else `title_hint` (the title typed at
+    submission, or the provider's file label the provider adapter stored over it). A single video is
+    named by its file stem, which tells the episodes of a series apart; several videos by their top
+    folder, the title they share. Whatever the source, the text goes through the title alphabet of
+    organise._label (no control or format characters, no path separators, no ':', at most 120
+    characters), and nothing usable left gives None. The link is never a source."""
+    if len(paths) == 1:
+        name = PurePosixPath(paths[0]).stem
+    else:
+        name = paths[0].split("/")[0] if paths else None
+    return _label(name) or _label(hint)
+
+
+def _titles(db, rows):
+    """Each job's title, for rows that carry `id` and `title_hint`: one query for all of them."""
+    paths = {}
+    if rows:
+        ids = [row["id"] for row in rows]
+        for job_id, path in db.execute(f"""
+                SELECT job_id, final_path FROM files WHERE role='video' AND final_path IS NOT NULL
+                AND job_id IN ({",".join("?" * len(ids))}) ORDER BY job_id, final_path""", ids):
+            paths.setdefault(job_id, []).append(path)
+    return {row["id"]: _title(paths.get(row["id"], []), row["title_hint"]) for row in rows}
 
 
 class Jobs:
@@ -219,14 +258,21 @@ class Jobs:
                 return 200, self.organiser.held(jid, data["confirm"])
             state = self.organiser.request(jid, action, data)
             return (200 if state == "imported" else 202), {"id": jid, "state": state}
+        if method == "POST" and not query and (match := FORGET.fullmatch(path)):
+            # The owner's counterpart of a removal through the cleanup routes, so it takes their word.
+            self.auth.authorize(request, "cleanup")
+            if length:
+                raise Denied(400)
+            self.queue.forget(match[1])
+            return 200, {"id": match[1], "state": "imported", "forgotten": True}
         if method == "POST" and path == "/jobs" and not query:
             name = self.auth.authorize(request, "submit")
             return self._submit(name, _body(stream, length))
         if length:
             raise Denied(400)
         if method == "GET" and path == "/jobs":
-            self.auth.authorize(request, "list")
-            return self._list(query)
+            name = self.auth.authorize(request, "list")
+            return self._list(query, owner=name == "owner")
         keep = query == "keep=1" and method == "POST" and path.endswith("/cancel")
         if query and not keep:
             raise Denied(400)
@@ -242,16 +288,18 @@ class Jobs:
         if match:
             job_id, action = match.groups()
             if method == "GET" and not action:
-                self.auth.authorize(request, "details")
+                name = self.auth.authorize(request, "details")
                 with self.queue._connection() as db:
-                    row = db.execute(f"SELECT {PUBLIC} FROM jobs WHERE id=?", (job_id,)).fetchone()
+                    row = db.execute(f"SELECT {PUBLIC},cleared,title_hint FROM jobs WHERE id=?",
+                                     (job_id,)).fetchone()
                     if not row:
                         raise KeyError
+                    titles = _titles(db, [row]) if name == "owner" else None
                     events = db.execute("""
                         SELECT at,from_state,to_state FROM events WHERE job_id=?
                         ORDER BY seq DESC LIMIT 100
                     """, (job_id,)).fetchall()
-                return 200, {**row, "events": list(map(dict, reversed(events)))}
+                return 200, {**_shown(row, titles), "events": list(map(dict, reversed(events)))}
             if method == "POST" and action:
                 self.auth.authorize(request, action)
                 if keep:
@@ -263,7 +311,7 @@ class Jobs:
                 return 202, {"id": job_id, "control": action}
         raise KeyError
 
-    def _list(self, query):
+    def _list(self, query, *, owner):
         params = _unique(parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2))
         state, limit = params.pop("state", None), params.pop("limit", "50")
         if (params or (state is not None and state not in STATES)
@@ -271,10 +319,12 @@ class Jobs:
             raise ValueError
         with self.queue._connection() as db:
             rows = db.execute(f"""
-                SELECT {PUBLIC} FROM jobs WHERE (? IS NULL OR state=?)
+                SELECT {PUBLIC},cleared,title_hint FROM jobs WHERE (? IS NULL OR state=?)
                 ORDER BY seq DESC LIMIT ?
-            """, (state, state, int(limit)))
-            return 200, {"jobs": list(map(dict, rows))}
+            """, (state, state, int(limit))).fetchall()
+            # The owner alone gets titles (invariant 4), with one more query for the whole page.
+            titles = _titles(db, rows) if owner else None
+            return 200, {"jobs": [_shown(row, titles) for row in rows]}
 
     def _submit(self, name, data, *, canary=False):
         try:
