@@ -10,3 +10,5 @@
 !media_inbox/manifest.webmanifest
 !media_inbox/icon.svg
 !tests/test_*.py
+!tests/fixtures/*.json
+!tests/fixtures/*.sql
