@@ -78,11 +78,14 @@ const singleDigest = createHash("sha256").update("Single S03E04.mkv").digest("he
 // Rows the bodiless match lookup returns, set per check: one exact name, or the same name twice.
 let matchFiles = [];
 // The queue the page lists. The first button a device sees is B's pause.
-const jobList = [{id:"A", state:"review", provider:"direct", review_reason:"title"},
+// Titles go to the owner only (the fixture drops them for a device): none, the longest the server sends as
+// one unbroken word, and markup that must show as text.
+const longTitle = "Long".repeat(30);
+const jobList = [{id:"A", state:"review", provider:"direct", review_reason:"title", title:null},
   {id:"C", state:"review", provider:"direct", review_reason:"no-video"},
-  {id:"B", state:"downloading", expected_size:1000, bytes_done:510, provider:"direct"},
-  {id:"D", state:"downloading", expected_size:40 * 2**30, bytes_done:1536, provider:"torbox"},
-  {id:"E", state:"imported", expected_size:734003200, bytes_done:0, provider:"direct"}];
+  {id:"B", state:"downloading", expected_size:1000, bytes_done:510, provider:"direct", title:longTitle},
+  {id:"D", state:"downloading", expected_size:40 * 2**30, bytes_done:1536, provider:"torbox", title:"North Wind (2012)"},
+  {id:"E", state:"imported", expected_size:734003200, bytes_done:0, provider:"direct", title:"<b>Quiet</b> Harbor"}];
 async function fixture({requestId, request}) {
   const url = new URL(request.url);
   assert.equal(url.origin, origin);
@@ -123,7 +126,7 @@ async function fixture({requestId, request}) {
           else if (jobStatus !== 201) data = jobReply;
         }
         else if (!name) responseCode = 401;
-        else data = {jobs:jobList};
+        else data = {jobs:name === "owner" ? jobList : jobList.map(({title, ...job}) => job)};
         break;
       case "/api/v1/jobs/A/inspect": data = {items:[{name:hostile, role:"video", size:5 * 2**30 + 2**29}]}; break;
       case "/api/v1/jobs/C/inspect": data = {items:[{name:"media.unknown", role:"unknown", size:500, confirm:"discard"}]}; break;
@@ -290,6 +293,18 @@ try {
   assert.ok((await cardText("E")).includes("700 MiB of 700 MiB"));
   const buttons = id => js(`[...$("jobs").children[${jobList.findIndex(job => job.id === id)}].querySelectorAll("button")].map(b => b.textContent)`);
   assert.deepEqual(await buttons("E"), ["Forget"]);
+  // A title leads its card as text, with the usual line beneath it; a card without one looks as before.
+  const heads = () => js(`[...$("jobs").children].map(a => [a.querySelector("h3").textContent,
+    a.querySelector("h3").nextElementSibling.tagName, a.querySelector("h3").nextElementSibling.textContent])`);
+  assert.deepEqual((await heads()).map(([head, , text], n) => jobList[n].title ? [head, text] : [head]), [
+    ["auto · direct · Needs a check"], ["auto · direct · Needs a check"],
+    [longTitle, "auto · direct · Downloading"], ["North Wind (2012)", "auto · torbox · Downloading"],
+    ["<b>Quiet</b> Harbor", "auto · direct · In the library"]]);
+  assert.equal(await js(`$("jobs").querySelectorAll("b").length`), 0);
+  // The longest title wraps inside its card at 360 px; the card's controls stay on screen.
+  assert.equal(await js(`(() => { const card = $("jobs").children[2], head = card.querySelector("h3").getBoundingClientRect();
+    const box = card.getBoundingClientRect(), pause = card.querySelector("button").getBoundingClientRect();
+    return head.height > 30 && head.right <= box.right && pause.right <= 360 && pause.left >= 0; })()`), true);
   assert.equal(await js(`/NaN|MiB of 0|undefined/.test($("jobs").textContent)`), false);
   // Every state the page knows, plus codes it does not know: labels in plain words, codes kept as small text.
   const states = await js(`Object.keys(STATES)`);
@@ -600,6 +615,8 @@ try {
   await until(`$("jobs").children.length === ${jobList.length}`);
   assert.equal(await js(`$("owner").hidden && !$("jobs").textContent.includes("Inspect")`), true);
   assert.deepEqual(await buttons("E"), []);
+  assert.deepEqual((await heads()).map(([head]) => head), ["auto · direct · Needs a check", "auto · direct · Needs a check",
+    "auto · direct · Downloading", "auto · torbox · Downloading", "auto · direct · In the library"]);
   await hosted("phone");
   await js(`document.querySelector("[data-tab=add]").click(); $("kind").value="stream"; source();
             $("paste").value=${JSON.stringify(wrapper)}; $("send").click()`);

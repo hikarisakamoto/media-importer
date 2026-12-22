@@ -404,7 +404,12 @@ function explain(parent, job) {
 }
 function card(job) {
   const box = node($("jobs"), "article");
-  node(box, "h3", `${job.category_hint || "auto"} · ${job.provider} · ${stateLabel(job.state)}`);
+  const line = `${job.category_hint || "auto"} · ${job.provider} · ${stateLabel(job.state)}`;
+  // The server sends a title to the owner alone. It is text, never markup; without one the line leads.
+  if (typeof job.title === "string" && job.title) {
+    node(box, "h3", job.title);
+    node(box, "p", line);
+  } else node(box, "h3", line);
   if (job.expected_size) {
     const progress = node(box, "progress");
     progress.setAttribute("aria-label", "Downloaded");

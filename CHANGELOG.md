@@ -92,6 +92,10 @@ The first images are those of the release candidate `0.1.0-rc.1`.
   added again; before, it was refused as already queued for ever. Nothing on disk changes and the job
   stays imported. Jobs in the list and detail carry `"forgotten"`. A forgotten job's file counts as a
   copy in the library only while it is still at the path where it was placed.
+- Queue cards show the owner a title, so downloads can be told apart: the job's library name, else the
+  title given at submission or the provider's file label. The job list and detail carry `"title"` for
+  the owner's own session only, normalised to the title alphabet and cut to 120 characters; devices
+  never get the field. Invariant 4 in `docs/invariants.md` states the exception.
 
 ### Fixed
 
