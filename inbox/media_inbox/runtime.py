@@ -16,7 +16,7 @@ from .aria2 import Driver
 from .auth import Auth
 from .backup import Backup
 from .cleanup import Cleanup
-from .db import Conflict, Queue
+from .db import Conflict, Queue, SchemaVersionError
 from .direct import Direct, Held
 from .health import Health
 from .imports import Imports
@@ -88,9 +88,18 @@ def assemble(settings, root, state, *, api=None, relay=None):
             pass
         # Reapply after an engine restart, including one between polls.
         limits.apply()
-        direct.tick()
-        if provider is not None:
-            provider.tick()
+        # The two passes are independent: a dependency fault in one does not skip the other. The
+        # first such fault is raised afterwards, as before; any other error stops the worker at once.
+        fault = None
+        for adapter in (direct, provider):
+            if adapter is None:
+                continue
+            try:
+                adapter.tick()
+            except (Conflict, RpcError, OSError, sqlite3.Error) as error:
+                fault = fault or error
+        if fault is not None:
+            raise fault
 
     return jobs, ((driver.poll, 1), (process, 5),
                   (backup.tick, 30), (health.check, 30))
@@ -151,6 +160,11 @@ def serve(settings, env, root, *, api=None):
             api = Transport(egress.enforced)
         relay = (stack.enter_context(BridgeRelay(time.time, settings.relay_bind, settings.relay_peer))
                  if api is not None else None)
-        jobs, tasks = assemble(settings, root, state, api=api, relay=relay)
+        try:
+            jobs, tasks = assemble(settings, root, state, api=api, relay=relay)
+        except SchemaVersionError as error:
+            # Usually a database written by a newer release; it is left as it was.
+            print(f"media-inbox: {error}", file=sys.stderr)
+            return 1
         with Listener(("0.0.0.0", LISTEN_PORT), jobs, gateway=gateway, setup=setup) as server:
             return run(server, tasks, stop)

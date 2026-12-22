@@ -11,7 +11,8 @@ rollback is safe only when you know both.
 - Migrations only go up. When the inbox opens a database with a lower number, it upgrades it in one
   transaction, step by step, to its own number. It never lowers the number.
 - An inbox that finds a higher number than its own leaves the schema and the number as they are: it
-  refuses to start and exits with status 1.
+  refuses to start and exits with status 1. It prints one line naming both numbers, such as
+  `media-inbox: database schema version 8 is not supported: this release opens versions 0 to 7`.
 - So an image may be rolled back only to one with the same schema number. To go back past a schema
   change, restore a copy made before the upgrade (below) and start the older image on it. Jobs
   submitted after that copy was made are lost.

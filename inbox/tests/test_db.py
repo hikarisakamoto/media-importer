@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -8,7 +9,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from media_inbox.db import Conflict, Duplicate, Queue
+from media_inbox import db as module
+from media_inbox.db import Conflict, Duplicate, Queue, SchemaVersionError
 
 
 class QueueTests(unittest.TestCase):
@@ -122,6 +124,53 @@ os._exit(24)
         self.assertFalse(q.pending())
         self.assertEqual(q.get(job)["reserved_bytes"], 0)
         self.assertNotEqual(job, self.submit())
+
+    def test_a_pending_control_repeated_is_already_done(self):
+        q = self.queue
+        job = self.submit()
+        q.transition(job, "resolving")
+        q.reconcile(job, q.prepare_dispatch(job, 123), found=True)
+        q.request_control(job, "pause")
+        stored = q.get(job)
+        self.now += 5
+        q.request_control(job, "pause")      # the same request again: accepted, nothing new stored
+        self.assertEqual(dict(q.get(job)), dict(stored))
+        for other in ("cancel", "keep", "resume"):
+            with self.subTest(other=other), self.assertRaises(Conflict):
+                q.request_control(job, other)
+        self.assertEqual(q.get(job)["control"], "pause")
+        q.finish_control(job, "pause")
+        self.assertEqual((q.get(job)["state"], q.get(job)["control"]), ("paused", None))
+        with self.assertRaises(Conflict):
+            q.request_control(job, "pause")  # finished: judged by the job's state again
+
+    def test_a_newer_database_is_refused_by_name_and_left_as_it_was(self):
+        for found in (module.SCHEMA_VERSION + 1, 99, -1):
+            with self.subTest(found=found):
+                db = sqlite3.connect(self.path)
+                try:
+                    db.execute(f"PRAGMA user_version={found}")
+                finally:
+                    db.close()
+                with self.assertRaises(SchemaVersionError) as caught:
+                    self.reopen()
+                self.assertEqual((caught.exception.found, caught.exception.supported),
+                                 (found, module.SCHEMA_VERSION))
+                self.assertIsInstance(caught.exception, RuntimeError)
+                self.assertIn(f"version {found} ", str(caught.exception))
+                self.assertIn(str(module.SCHEMA_VERSION), str(caught.exception))
+                db = sqlite3.connect(self.path)
+                try:
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], found)
+                finally:
+                    db.close()
+
+    def test_each_step_of_the_chain_sets_the_number_it_reaches(self):
+        self.assertEqual(module.SCHEMA_VERSION, 7)
+        self.assertNotIn("user_version", module._MIGRATIONS[0])
+        for version, script in enumerate(module._MIGRATIONS[1:], start=2):
+            with self.subTest(version=version):
+                self.assertEqual(re.findall(r"PRAGMA user_version=(\d+);", script), [str(version)])
 
     def test_retry_backoff_cap_and_manual_retry(self):
         job = self.submit()

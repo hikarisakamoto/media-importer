@@ -47,7 +47,7 @@ HOLD='"imports: " + (if .paused then "paused" + (if .migration then " (migration
       + (if .active then ", active \(.active | safe)" else "" end)
       + (if .canary then ", canary \(.canary | safe)" else "" end)'
 READY='' BASE='' SCHEME='' CA='' TOKEN='' CODE='' BODY=''
-AUTH=device ORIGIN='' SESSION='' DUMP='' HEAD=''
+AUTH=device ORIGIN='' SESSION='' DUMP='' HEAD='' SUBMIT=''
 
 usage() {
   cat <<'U'
@@ -201,9 +201,28 @@ http() {
   fi
 }
 
+# refusal CODE: the sentence for a refused submission's reason (docs/interface.md, "Refusal reasons"); nothing
+# for a code this client does not know, whose summary then names the code alone.
+refusal() {
+  case $1 in
+    invalid-input) echo "not accepted: check the link, the category and the title";;
+    characters) echo "the link contains spaces, control characters or characters that are not plain ASCII";;
+    scheme) echo "the link must start with https:// (or http://, where the inbox allows it)";;
+    credentials) echo "the link carries a user name or password before the host name";;
+    host) echo "the host name is not a public name or address";;
+    port) echo "the link uses a port the inbox does not allow";;
+    addon) echo "the link belongs to a streaming add-on or is a playback or resolve address, not a file";;
+    dns) echo "the host name could not be looked up; check it, or try again later";;
+    address) echo "the host name leads to a private or reserved address";;
+    unsupported-source) echo "the link is a stream, a playlist, a provider page or has a # part, not a plain file link";;
+    invalid-selection) echo "the provider item or file number is out of range";;
+    provider-disabled) echo "provider items are not accepted because the provider is not enabled on this inbox";;
+  esac
+}
+
 # End the program for an HTTP status that is not a success: body on stdout, summary on stderr.
 refuse() {
-  local status=7 text json detail=''
+  local status=7 text json detail='' reason sentence
   case $CODE in
     401) status=4
       if [[ -n $DUMP ]]; then text="the password was refused"
@@ -229,6 +248,11 @@ refuse() {
       else [(.error | word), (.reason | word),
             (.retry_after | if type == "number" then "retry after \(.) s" else empty end)] | join(": ")
       end' 2>/dev/null) || detail=''
+    if [[ $CODE == 422 && -n $SUBMIT ]]; then
+      reason=$(printf '%s' "$json" | jq -r '.reason | if type == "string" then . else "" end' 2>/dev/null) || reason=''
+      sentence=$(refusal "$reason")
+      if [[ -n $sentence ]]; then text=$sentence; fi
+    fi
   fi
   printf 'media: HTTP %s: %s%s\n' "$CODE" "$text" "${detail:+ ($detail)}" >&2
   exit "$status"
@@ -421,6 +445,7 @@ cmd_add() {
       --rawfile title <(printf '%s' "$title") '
     {url: $url, category: $category} + (if $title != "" then {title: $title} else {} end)') \
     || die "cannot build the request"
+  SUBMIT=1
   call POST /jobs "$body"
   show '"\(.state | safe) \(.id | safe)"'
 }

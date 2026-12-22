@@ -534,6 +534,24 @@ class Contract(Harness):
                 self.assertIn(shown or "", result.text)
                 self.assertNotIn("queued " + JOB, result.out)
 
+    def test_a_refused_submission_prints_the_sentence_for_its_reason(self):
+        add = ("media-add", "https://example.com/resource")
+        for reason, shown in (("dns", "the host name could not be looked up"),
+                              ("addon", "streaming add-on"),
+                              ("provider-disabled", "the provider is not enabled"),
+                              ("invalid-input", "check the link, the category and the title"),
+                              ("some-new-code", "the request was refused (unsupported: some-new-code)")):
+            with self.subTest(reason=reason):
+                result = self.run_client(*add, plan=[(422, {"error": "unsupported", "reason": reason})])
+                self.assertEqual(result.code, 6, result.text)
+                self.assertEqual(len(result.err.splitlines()), 1, result.err)
+                self.assertIn(shown, result.err)
+                self.assertIn(reason, result.err)
+        # Only a submission's refusal is explained: a refused list keeps the plain summary.
+        result = self.run_client("media-list", plan=[(422, {"error": "unsupported", "reason": "dns"})])
+        self.assertEqual(result.code, 6, result.text)
+        self.assertIn("the request was refused (unsupported: dns)", result.err)
+
     def test_transport_failures_exit_3(self):
         for status in (6, 7, 28, 35, 60):
             with self.subTest(curl=status):

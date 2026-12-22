@@ -290,6 +290,77 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.post({}, self.device)[0], 401)
         self.assertEqual(self.queue.pending(), [])
 
+    def test_a_refused_submission_names_its_fixed_reason(self):
+        self.api.providers = Providers(None)
+        for data, reason in (
+                (dict(url=URL, category="poem"), "invalid-input"),
+                (dict(url="https://files.example.org/a b.mkv"), "characters"),
+                (dict(url="http://files.example.org/a.mkv"), "scheme"),
+                (dict(url="https://user:pw@files.example.org/a.mkv"), "credentials"),
+                (dict(url="https://files.localhost/a.mkv"), "host"),
+                (dict(url="https://files.example.org:8080/a.mkv"), "port"),
+                (dict(url="https://addon.strem.fun/a.mkv"), "addon"),
+                (dict(url="https://files.example.org/resolve/a.mkv"), "addon"),
+                (dict(url="https://127.0.0.1/a.mkv"), "address"),
+                (dict(url="https://files.example.org/stream/a.mkv"), "unsupported-source"),
+                (dict(url="https://files.example.org/list.m3u8"), "unsupported-source"),
+                (dict(source=dict(type="torbox", item=42, file=0)), "provider-disabled"),
+                (dict(url="torbox:42/0"), "provider-disabled")):
+            with self.subTest(reason=reason, data=data):
+                self.assertEqual(self.post(data), (422, {"error": "unsupported", "reason": reason}))
+        self.api.providers = Providers(TorBox(Secret("CANARY")))
+        self.assertEqual(self.post(dict(source=dict(type="torbox", item=2**63, file=0))),
+                         (422, {"error": "unsupported", "reason": "invalid-selection"}))
+        self.api.resolve = Mock(side_effect=OSError)
+        self.assertEqual(self.post(dict(url=URL)), (422, {"error": "unsupported", "reason": "dns"}))
+        self.assertEqual(self.queue.pending(), [])
+
+    def test_a_refusal_reply_carries_nothing_from_the_link(self):
+        for url in ("https://CANARY.example.org:9/CANARY",
+                    "https://CANARY@files.example.org/CANARY",
+                    "https://files.example.org/stream/CANARY.mkv?CANARY=1",
+                    "javascript:CANARY",
+                    "https://files.example.org/\u001b[31mCANARY",
+                    "https://xn--CANARY.example.org/a",
+                    "https://CANARY.strem.fun/play"):
+            with self.subTest(url=url):
+                self.api.resolve = lambda *_: ["10.0.0.1"]
+                status, body = self.post(dict(url=url, title="CANARY"))
+                self.assertEqual((status, body["error"]), (422, "unsupported"))
+                self.assertNotIn("canary", json.dumps(body).lower())
+                self.assertIn(body["reason"], {"invalid-input", "characters", "scheme", "credentials", "host",
+                                               "port", "addon", "dns", "address", "unsupported-source"})
+
+    def test_an_unknown_or_uncoded_error_is_still_invalid_input(self):
+        from media_inbox.server import Refused
+        for code in ("CANARY", None, ["host"], "Invalid provider reference"):
+            self.assertEqual(Refused(code).args, ("invalid-input",))
+        self.api.inputs.direct = Mock(side_effect=ValueError("Invalid source CANARY"))
+        self.assertEqual(self.post(dict(url=URL)), (422, {"error": "unsupported", "reason": "invalid-input"}))
+
+    def test_a_denial_with_an_unlisted_status_still_gets_a_reply(self):
+        from media_inbox.auth import Denied
+        for status, error in ((429, "denied"), (409, "denied"), (404, "denied"), (403, "forbidden")):
+            with self.subTest(status=status):
+                self.api.auth = Mock(authorize=Mock(side_effect=Denied(status)))
+                self.assertEqual(self.api.handle(self.device, "GET", "/api/v1/jobs"), (status, {"error": error}))
+
+    def test_a_pending_control_sent_again_is_accepted_once(self):
+        ident = self.post(dict(url=URL))[1]["id"]
+        self.queue.transition(ident, "resolving")
+        self.queue.reject_source(ident, "object-missing")   # failed: retry, keep and cancel all apply
+        route = f"/api/v1/jobs/{ident}/"
+        self.assertEqual(self.api.handle(self.device, "POST", route + "cancel"),
+                         (202, {"id": ident, "control": "cancel"}))
+        stored = dict(self.queue.get(ident))
+        self.assertEqual(self.api.handle(self.device, "POST", route + "cancel"),
+                         (202, {"id": ident, "control": "cancel"}))
+        self.assertEqual(dict(self.queue.get(ident)), stored)
+        for other in ("cancel?keep=1", "retry"):
+            self.assertEqual(self.api.handle(self.device, "POST", route + other),
+                             (409, {"error": "invalid-state"}))
+        self.assertEqual(self.queue.get(ident)["control"], "cancel")
+
     def test_owner_limits(self):
         rpc = Mock()
         rpc.call.return_value = "OK"

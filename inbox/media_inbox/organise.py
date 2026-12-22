@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import stat
+import unicodedata
 from pathlib import PurePosixPath
 
 from . import naming
@@ -50,6 +51,45 @@ def _fix(data):
         if key in data and (type(data[key]) is not int or not low <= data[key] <= high):
             raise ValueError
     return data
+
+
+_TITLE = re.compile(r"[\w '(),&+.-]")  # one character of a title _fix accepts
+_OPEN, _CLOSE = "[{<", "]}>"
+TITLE_BYTES = 170  # leaves room for the extension in a 180-byte file name (inventory.NAME_BYTES)
+
+
+def _label(text):
+    """Turn a provider's file label into a title _fix accepts, or None when nothing usable is left.
+
+    Other brackets become parentheses, a colon becomes " -", a combining mark that did not compose
+    with its letter is dropped, and every other character outside the title alphabet (separators,
+    controls, format characters, symbols) becomes a space; runs of dots and spaces collapse. The
+    result is cut to 120 characters and TITLE_BYTES bytes at a word boundary.
+    """
+    if not isinstance(text, str):
+        return None
+    words = []
+    for c in unicodedata.normalize("NFKC", text):
+        if _TITLE.fullmatch(c):
+            words.append(c)
+        elif c in _OPEN or c in _CLOSE:
+            words.append("(" if c in _OPEN else ")")
+        elif unicodedata.category(c).startswith("M"):
+            continue  # the title alphabet has no marks; a space would split the word
+        else:
+            words.append(" -" if c == ":" else " ")
+    title = re.sub(r"\.{2,}", " ", "".join(words))
+    title = re.sub(r" +", " ", title).strip(" .-")
+    while len(title) > 120 or len(title.encode()) > TITLE_BYTES:
+        limit = min(120, len(title) - 1)
+        head = title[:limit] if title[limit] == " " else title[:limit].rpartition(" ")[0]
+        title = (head or title[:limit]).rstrip(" .-")
+    if not any(c.isalnum() for c in title):
+        return None
+    try:
+        return _fix({"title": title})["title"]
+    except ValueError:
+        return None
 
 
 def _targets(entries, fix):
@@ -227,11 +267,8 @@ class Organiser:
                      and PurePosixPath(job["transfer_name"]).stem == "media")
         if automatic:
             # Use a literal label, not a metadata guess. Signed paths are private.
-            label = job["title_hint"] if job["provider"] == "torbox" else None
-            try:
-                fix = _fix({"title": label})
-            except ValueError:
-                fix = {"title": "Watch Later " + jid[-8:]}
+            label = _label(job["title_hint"]) if job["provider"] == "torbox" else None
+            fix = {"title": label or "Watch Later " + jid[-8:]}
         target, reason, files = self._scan(job, area, fix)
         snapshot = hashlib.sha256(json.dumps(sorted(
             (f.source, f.device, f.inode, f.digest) for f in files)).encode()).hexdigest()

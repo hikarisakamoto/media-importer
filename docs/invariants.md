@@ -24,14 +24,16 @@ no test yet.
 
 **Rule.** Before `addUri`, the job stores a random dispatch key (which is also the engine's transfer id) with
 status `unknown`. No new dispatch is made for that job until the key has been looked up in the engine's
-active, waiting and stopped lists.
+active, waiting and stopped lists. The download is added paused and started only once the engine shows the
+reservation it was given (invariant 5).
 
 **Why.** The reply to `addUri` can be lost after the engine has accepted it. Without the stored key a retry
 would start a second writer into the same folder.
 
 **Example.** The inbox crashes right after sending `addUri`. On restart, `pending()` returns the job with
-`dispatch_status='unknown'`; the poll finds the key in the engine and moves the job to `downloading`
-instead of sending it again.
+`dispatch_status='unknown'`; the poll finds the key in the engine, still paused, checks its `expected-size`,
+starts it and moves the job to `downloading` instead of sending it again. A download that does not show
+the size is removed unstarted.
 
 **Test.** `inbox/tests/test_db.py` (`test_concurrent_submission_and_lost_rpc_reply`) and
 `inbox/tests/test_aria2.py` (`test_lost_reply_and_cadence`).
@@ -80,11 +82,20 @@ content encoding, or (when `expected-etag` is set) a different ETag.
 **Why.** The engine resolves names and follows the server itself, out of the inbox's sight. The size and
 ETag stop a changed or substituted object from being written past what was reserved.
 
+A stock aria2 accepts both options in `addUri` without an error and ignores them, so the inbox asks for
+proof. New work is held, like a closed gate, unless `aria2.getGlobalOption` lists `expected-size`. Each
+download is added paused and started only after `aria2.getOption` for it shows the size, and the ETag when
+one was sent; otherwise it is removed unstarted and counts as a failed attempt.
+
 **Example.** The inbox probed 1000 bytes; at download time the server redirects to another host, or answers
 with 5000 bytes. The engine aborts the transfer instead of following or writing it.
 
 **Test.** `inbox/tests/test_direct.py` (`test_ranged_file_is_dispatched`) checks the options the inbox
-sends. `engine/tests/test_image.sh` checks that the built engine accepts both options. The contract is in
+sends, and `test_an_engine_without_the_guard_holds_every_job_and_refuses_none` that an unproven engine
+holds jobs without refusing them. `inbox/tests/test_rpc.py` (`GuardTests`) and `inbox/tests/test_aria2.py`
+(`EngineTests`) cover the proof against a fake engine. `engine/tests/test_image.sh` checks the built engine
+and its health probe, with a stock aria2 as the negative control, and `tests/integration/pair_test.sh`
+runs the inbox's code against both engines. The contract is in
 [contracts/engine-options.md](contracts/engine-options.md).
 
 ## 6. Staging holds single-link regular files; publishing is an exclusive link, never a replacement
@@ -111,7 +122,13 @@ confirmation is carried out only if a new scan gives the same snapshot.
 **Example.** A file of a job in review is replaced before the owner's title is carried out: the job stays
 in `review` with the reason `changed` and nothing is placed.
 
-**Test.** `inbox/tests/test_organise.py` (`test_changed_review_needs_new_confirmation`).
+A file that changes after the confirmation is refused by the placement itself ("source changed"). The job
+waits and tries again every ten minutes; when the sixth try since the confirmation still ends that way
+with nothing placed, the plan is dropped and the job returns to `review` as `placement-failed`, where the
+owner can fix, confirm or discard it.
+
+**Test.** `inbox/tests/test_organise.py` (`test_changed_review_needs_new_confirmation`) and
+`inbox/tests/test_imports.py` (`test_a_source_that_changed_ends_in_review_and_can_be_discarded`).
 
 ## 8. `rpc.BOUND` is one more than the engine's `max-download-result`
 
@@ -124,8 +141,8 @@ partial picture could hide a writer.
 **Example.** If the engine were set to keep 5000 stopped results, `tellStopped` could return 1001 rows and
 every snapshot would fail closed until `BOUND` was raised to match.
 
-**Test.** `inbox/tests/test_rpc.py` covers the fail-closed rule for a full list. No test ties `BOUND` to the
-engine's configuration yet.
+**Test.** `inbox/tests/test_rpc.py` covers the fail-closed rule for a full list.
+`inbox/tests/test_engine_contract.py` ties `BOUND` to `max-download-result` in `engine/aria2.conf`.
 
 ## 9. Four relay streams
 
@@ -141,8 +158,8 @@ agree.
 **Example.** With `TORBOX_SPLITS=3` and one transfer already active, the next transfer gets one
 connection; with two active, it waits.
 
-**Test.** `inbox/tests/test_torbox.py` (`test_relay_caps_connections_over_all_engine_rows`). No test
-checks that the four places agree.
+**Test.** `inbox/tests/test_torbox.py` (`test_relay_caps_connections_over_all_engine_rows`).
+`inbox/tests/test_engine_contract.py` checks that the four places agree.
 
 ## 10. One folder, two names
 

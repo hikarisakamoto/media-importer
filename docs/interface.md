@@ -59,7 +59,8 @@ Routes under `/api/v1/` other than the account routes answer errors as JSON:
 | 409 | `{"error":"invalid-state"}` | not allowed in the job's current state |
 | 409 | `{"duplicate_of":"<job id>"}` | the same source is already queued |
 | 413 | `{"error":"body-too-large"}` | body over 64 KiB |
-| 422 | `{"error":"unsupported","reason":"invalid-input"}` | the input or a value is not accepted |
+| other 4xx | `{"error":"denied"}` | a refusal with no more specific word; no route answers this today |
+| 422 | `{"error":"unsupported","reason":"<code>"}` | the input or a value is not accepted; a refused submission names one of the [refusal reasons](#refusal-reasons), anything else says `invalid-input` |
 | 422 | `{"error":"<code>"}` | the provider refused, for example `object-missing` |
 | 429 | `{"error":"rate-limit"}` or `{"error":"queue-full"}` | admission limits |
 | 429 | `{"error":"provider-backoff","retry_after":<seconds>}` | the provider asked to wait |
@@ -67,6 +68,27 @@ Routes under `/api/v1/` other than the account routes answer errors as JSON:
 
 The account routes (`/api/v1/session`, `/login`, `/setup`, `/logout`, `/devices…`) answer any refusal as
 `{"error":"account-request-denied"}` with the status that applies (400, 401, 403, 404, 409 or 429).
+
+## Refusal reasons
+
+A refused `POST /api/v1/jobs` (or `POST /api/v1/imports/canary`) answers
+`422 {"error":"unsupported","reason":"<code>"}`. The code is a fixed word chosen by the inbox; it never
+carries any part of the link. One plain sentence per code, for a page or a client to show:
+
+| Code | Sentence |
+|---|---|
+| `invalid-input` | The request is not one the inbox accepts: check the link, the category and the title. |
+| `characters` | The link contains spaces, control characters or characters that are not plain ASCII. |
+| `scheme` | The link must start with `https://` (or `http://`, where the inbox allows it). |
+| `credentials` | The link carries a user name or password before the host name. |
+| `host` | The host name is not a public name or address. |
+| `port` | The link uses a port the inbox does not allow. |
+| `addon` | The link belongs to a streaming add-on or is a playback or resolve address, not a file. |
+| `dns` | The host name could not be looked up. Check it, or try again later. |
+| `address` | The host name leads to a private or reserved address. |
+| `unsupported-source` | The link is a stream, a playlist, a provider page or has a `#` part, not a plain file link. |
+| `invalid-selection` | The provider item or file number is out of range. |
+| `provider-disabled` | Provider items are not accepted because the provider is not enabled on this inbox. |
 
 ## Health
 
@@ -120,7 +142,8 @@ curl -s https://media.example.test/share --data-urlencode 'url=https://files.exa
 
 Creates the owner. Accepted only while the inbox runs with `INBOX_SETUP=true`, only from the gateway, and
 only once (`409` after). Body `{"password":"…"}`, 12 to 1024 characters. Needs the `Origin` header. Reply
-`201 {"created":true}`. Counts towards the sign-in limit below.
+`201 {"created":true}`. A refused setup counts towards the sign-in limit below; a successful one does
+not.
 
 ```sh
 read -rs PASSWORD; jq -n --arg password "$PASSWORD" '{password: $password}' |
@@ -132,8 +155,12 @@ read -rs PASSWORD; jq -n --arg password "$PASSWORD" '{password: $password}' |
 
 Body `{"password":"…"}` (owner) or `{"token":"…"}` (device). Needs the `Origin` header and no other
 credentials. Reply `200 {"signed_in":true}` with `Set-Cookie: __Host-inbox=…; Secure; HttpOnly;
-SameSite=Strict`. At most ten attempts in five minutes for all callers together, successful ones
-included; then `429`.
+SameSite=Strict`. After ten refused attempts in five minutes, counted for all callers together, every
+sign-in is answered `429` until the oldest refusal is five minutes old. Successful sign-ins are not
+counted. The limit is not kept per client: every request reaches the inbox from the gateway's address
+and carries no client identity the inbox could trust, so it cannot tell one device from another. A
+caller who keeps sending wrong passwords therefore blocks everyone's sign-in, though sessions already
+open keep working.
 
 ```sh
 read -rs PASSWORD; jq -n --arg password "$PASSWORD" '{password: $password}' |
@@ -216,7 +243,8 @@ Optional fields: `category` (`movie`, `series`, `anime`, `documentary`, `video` 
 with `422`.
 
 Reply `201 {"id":"<job id>","state":"queued"}`. Also `409 {"duplicate_of":…}`, `429` for the hourly
-limit per caller (`SUBMISSIONS_PER_HOUR`) or a full queue (`MAX_QUEUE`), `422` for anything not accepted.
+limit per caller (`SUBMISSIONS_PER_HOUR`) or a full queue (`MAX_QUEUE`), `422` for anything not accepted,
+with one of the [refusal reasons](#refusal-reasons) as `reason`.
 
 ```sh
 curl -s https://media.example.test/api/v1/jobs -H "Authorization: Bearer $TOKEN" \
@@ -245,9 +273,11 @@ curl -s https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0 -H "Au
 
 Any signed-in caller, no body. `cancel?keep=1` cancels the transfer but keeps the partial file and moves
 the job to `review`. The request is stored first and carried out by the engine poll. Reply
-`202 {"id":"…","control":"<action>"}`; `409` when the action does not apply to the job's state or another
-control is pending. The reply can be `503` even though the request was stored, when the immediate engine
-check fails; the action still happens on a later poll.
+`202 {"id":"…","control":"<action>"}`; `409` when the action does not apply to the job's state or a
+different control is pending. The same action sent again while it is still pending is answered `202` and
+stores nothing new, so a client may safely repeat a request whose reply it did not get. Once the request
+is stored the reply is `202`, even when the immediate engine check fails; the action then happens on a
+later poll.
 
 ```sh
 curl -s -X POST https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/pause \

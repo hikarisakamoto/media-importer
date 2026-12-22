@@ -44,6 +44,70 @@ CREATE TABLE secrets (handle TEXT PRIMARY KEY, ciphertext BLOB NOT NULL, created
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
+# The migration chain: step n moves a database at version n to n + 1, and every step after the first
+# sets the new number itself. The first creates the base tables; it always runs together with the
+# second, in one transaction. A new step is one more entry at the end. The scripts keep the exact text
+# earlier releases ran, white space included, because SQLite stores each statement as written.
+_MIGRATIONS = (
+    _SCHEMA,
+    """
+                    CREATE TABLE owner (
+                        id INTEGER PRIMARY KEY CHECK(id=1), salt BLOB NOT NULL, verifier BLOB NOT NULL
+                    );
+                    CREATE UNIQUE INDEX token_hash ON tokens(sha256);
+                    CREATE TABLE sessions (
+                        digest TEXT PRIMARY KEY, device TEXT REFERENCES tokens(name), expires REAL NOT NULL
+                    );
+                    CREATE TABLE login_attempts (at REAL NOT NULL);
+                    PRAGMA user_version=2;
+                """,
+    """
+                    ALTER TABLE jobs ADD COLUMN auth_profile TEXT;
+                    CREATE INDEX job_quota ON jobs(submitter, created_at);
+                    PRAGMA user_version=3;
+                """,
+    """
+                    ALTER TABLE jobs ADD COLUMN transfer_identity TEXT;
+                    ALTER TABLE jobs ADD COLUMN transfer_name TEXT;
+                    PRAGMA user_version=4;
+                """,
+    """
+                    ALTER TABLE jobs ADD COLUMN cleared INTEGER NOT NULL DEFAULT 0;
+                    DROP INDEX one_source;
+                    CREATE UNIQUE INDEX one_source ON jobs(input_sha256)
+                        WHERE state != 'cancelled' AND cleared=0;
+                    CREATE TABLE temporary_files (
+                        job_id TEXT NOT NULL REFERENCES jobs(id), source TEXT NOT NULL,
+                        relative TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
+                        size INTEGER NOT NULL, mtime INTEGER NOT NULL, ctime INTEGER NOT NULL,
+                        removed REAL, PRIMARY KEY(job_id, source)
+                    );
+                    CREATE UNIQUE INDEX temporary_path ON temporary_files(relative) WHERE removed IS NULL;
+                    PRAGMA user_version=5;
+                """,
+    """
+                    ALTER TABLE jobs ADD COLUMN provider_polls INTEGER NOT NULL DEFAULT 0;
+                    CREATE TABLE provider_creates (
+                        digest TEXT PRIMARY KEY, item INTEGER, started REAL NOT NULL
+                    );
+                    CREATE TABLE provider_consent (
+                        digest TEXT PRIMARY KEY, challenge TEXT NOT NULL, expires REAL NOT NULL
+                    );
+                    PRAGMA user_version=6;
+                """,
+    """
+                    ALTER TABLE files ADD COLUMN device INTEGER;
+                    ALTER TABLE files ADD COLUMN inode INTEGER;
+                    ALTER TABLE files ADD COLUMN published_device INTEGER;
+                    ALTER TABLE files ADD COLUMN published_inode INTEGER;
+                    ALTER TABLE jobs ADD COLUMN review_action TEXT;
+                    ALTER TABLE jobs ADD COLUMN review_snapshot TEXT;
+                    CREATE INDEX duplicate_candidate ON files(size,sha256_partial);
+                    PRAGMA user_version=7;
+                """,
+)
+SCHEMA_VERSION = len(_MIGRATIONS)
+
 _NEXT = {
     "queued": {"resolving"},
     "resolving": {"waiting-space", "pending-provider", "pending-selection", "review"},
@@ -69,6 +133,15 @@ _CONTROLS = {
     "keep": {state: "review" for state in ("downloading", "paused", "link-expired", "failed")},
     "cancel": {state: "cancelled" for state in _NEXT if state != "organising"},
 }
+
+
+class SchemaVersionError(RuntimeError):
+    """The database's schema number is one this release cannot open, usually a newer release's."""
+
+    def __init__(self, found, supported):
+        self.found, self.supported = found, supported
+        super().__init__(f"database schema version {found} is not supported: "
+                         f"this release opens versions 0 to {supported}")
 
 
 class Conflict(ValueError):
@@ -115,78 +188,11 @@ class Queue:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 0:
-                # Explicit autocommit mode keeps executescript inside our BEGIN.
-                db.executescript(_SCHEMA)
-                version = 1
-            if version == 1:
-                db.executescript("""
-                    CREATE TABLE owner (
-                        id INTEGER PRIMARY KEY CHECK(id=1), salt BLOB NOT NULL, verifier BLOB NOT NULL
-                    );
-                    CREATE UNIQUE INDEX token_hash ON tokens(sha256);
-                    CREATE TABLE sessions (
-                        digest TEXT PRIMARY KEY, device TEXT REFERENCES tokens(name), expires REAL NOT NULL
-                    );
-                    CREATE TABLE login_attempts (at REAL NOT NULL);
-                    PRAGMA user_version=2;
-                """)
-                version = 2
-            if version == 2:
-                db.executescript("""
-                    ALTER TABLE jobs ADD COLUMN auth_profile TEXT;
-                    CREATE INDEX job_quota ON jobs(submitter, created_at);
-                    PRAGMA user_version=3;
-                """)
-                version = 3
-            if version == 3:
-                db.executescript("""
-                    ALTER TABLE jobs ADD COLUMN transfer_identity TEXT;
-                    ALTER TABLE jobs ADD COLUMN transfer_name TEXT;
-                    PRAGMA user_version=4;
-                """)
-                version = 4
-            if version == 4:
-                db.executescript("""
-                    ALTER TABLE jobs ADD COLUMN cleared INTEGER NOT NULL DEFAULT 0;
-                    DROP INDEX one_source;
-                    CREATE UNIQUE INDEX one_source ON jobs(input_sha256)
-                        WHERE state != 'cancelled' AND cleared=0;
-                    CREATE TABLE temporary_files (
-                        job_id TEXT NOT NULL REFERENCES jobs(id), source TEXT NOT NULL,
-                        relative TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
-                        size INTEGER NOT NULL, mtime INTEGER NOT NULL, ctime INTEGER NOT NULL,
-                        removed REAL, PRIMARY KEY(job_id, source)
-                    );
-                    CREATE UNIQUE INDEX temporary_path ON temporary_files(relative) WHERE removed IS NULL;
-                    PRAGMA user_version=5;
-                """)
-                version = 5
-            if version == 5:
-                db.executescript("""
-                    ALTER TABLE jobs ADD COLUMN provider_polls INTEGER NOT NULL DEFAULT 0;
-                    CREATE TABLE provider_creates (
-                        digest TEXT PRIMARY KEY, item INTEGER, started REAL NOT NULL
-                    );
-                    CREATE TABLE provider_consent (
-                        digest TEXT PRIMARY KEY, challenge TEXT NOT NULL, expires REAL NOT NULL
-                    );
-                    PRAGMA user_version=6;
-                """)
-                version = 6
-            if version == 6:
-                db.executescript("""
-                    ALTER TABLE files ADD COLUMN device INTEGER;
-                    ALTER TABLE files ADD COLUMN inode INTEGER;
-                    ALTER TABLE files ADD COLUMN published_device INTEGER;
-                    ALTER TABLE files ADD COLUMN published_inode INTEGER;
-                    ALTER TABLE jobs ADD COLUMN review_action TEXT;
-                    ALTER TABLE jobs ADD COLUMN review_snapshot TEXT;
-                    CREATE INDEX duplicate_candidate ON files(size,sha256_partial);
-                    PRAGMA user_version=7;
-                """)
-            elif version != 7:
-                raise RuntimeError("Unsupported inbox schema")
+            if not 0 <= version <= SCHEMA_VERSION:
+                raise SchemaVersionError(version, SCHEMA_VERSION)
+            # Explicit autocommit mode keeps executescript inside our BEGIN.
+            for script in _MIGRATIONS[version:]:
+                db.executescript(script)
             db.execute("COMMIT")
 
     @contextmanager
@@ -367,6 +373,17 @@ class Queue:
                 raise Conflict("Invalid source failure")
             self._move(db, job, "failed", last_error_code=code)
 
+    def review_dispatch(self, job_id, code):
+        """Hand a job whose dispatch failed for a reason of its own to a person, as `review` with
+        `code`. A job that moved on, has a control pending or an unknown dispatch is left to the
+        engine poll: returns False and changes nothing."""
+        with self._write() as db:
+            job = self._get(db, job_id)
+            if job["state"] != "resolving" or job["control"] or job["dispatch_status"] == "unknown":
+                return False
+            self._move(db, job, "review", review_reason=code)
+            return True
+
     def prepare_dispatch(self, job_id, reserved_bytes, *, name=None, identity=None, storage=None):
         """Return the committed aria2 GID. Even a crash before send requires reconciliation."""
         with self._write() as db:
@@ -406,8 +423,12 @@ class Queue:
                               updated_at=? WHERE id=?""", (self.clock(), job_id))
 
     def request_control(self, job_id, action):
+        """Store a control for the engine poll. The same control again while it is pending is
+        already done; a different one is refused until the pending one is finished."""
         with self._write() as db:
             job = self._get(db, job_id)
+            if action and job["control"] == action and job["dispatch_status"] != "unknown":
+                return
             self._ready(job)
             if job["state"] not in _CONTROLS.get(action, {}):
                 raise Conflict("Invalid control")

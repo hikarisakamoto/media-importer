@@ -136,3 +136,70 @@ class ImportTests(Fixture, unittest.TestCase):
         self.imports.run(jid)
         self.assertEqual(self.q.get(jid)["state"], "imported")
         self.assertEqual((self.temp / film.target).stat().st_nlink, 1)
+
+
+class StuckPlacement(Fixture, unittest.TestCase):
+    """A placement that keeps failing has an exit unless it is a storage fault or something was placed."""
+
+    def confirmed(self):
+        jid = self.job()
+        film = self.file(jid)
+        with self.q._write() as db:   # as the organiser leaves a reviewed job
+            db.execute("UPDATE jobs SET review_snapshot='fixture-snapshot' WHERE id=?", (jid,))
+        self.imports.confirm(jid, [film])
+        return jid, film
+
+    def tries(self, jid, count):
+        for _ in range(count):
+            self.imports.run(jid)
+            self.clock += 600
+
+    def test_a_source_that_changed_ends_in_review_and_can_be_discarded(self):
+        from media_inbox import imports
+        from media_inbox.organise import Organiser
+        jid, film = self.confirmed()
+        (self.root / "review" / jid / film.source).write_bytes(b"changed")   # same size, other bytes
+        self.tries(jid, imports.PLACEMENT_TRIES - 1)
+        self.assertEqual(self.q.get(jid)["state"], "waiting-library")
+        self.restart()                                    # the count is durable
+        self.tries(jid, 1)
+        row = self.q.get(jid)
+        self.assertEqual((row["state"], row["review_reason"]), ("review", "placement-failed"))
+        with self.q._connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM files WHERE job_id=?", (jid,)).fetchone()[0], 0)
+        self.assertFalse(list(self.temp.iterdir()))
+        organiser = Organiser(self.imports)
+        [item] = organiser.held(jid)["items"]
+        self.assertEqual(organiser.held(jid, item["confirm"]), {"state": "cancelled"})
+        self.assertFalse((self.root / "review" / jid).exists() and list((self.root / "review" / jid).iterdir()))
+
+    def test_a_fresh_confirmation_starts_a_new_count(self):
+        from media_inbox import imports
+        jid, film = self.confirmed()
+        source = self.root / "review" / jid / film.source
+        source.write_bytes(b"changed")
+        self.tries(jid, imports.PLACEMENT_TRIES)
+        self.assertEqual(self.q.get(jid)["state"], "review")
+        self.imports.confirm(jid, [self.file(jid, data=b"changed")])
+        self.tries(jid, 1)
+        self.assertEqual(self.q.get(jid)["state"], "imported")
+
+    def test_storage_faults_keep_retrying(self):
+        from media_inbox import imports
+        jid, _ = self.confirmed()
+        with patch("media_inbox.placement.place", side_effect=OSError(5, "I/O error")):
+            self.tries(jid, imports.PLACEMENT_TRIES * 2)
+        self.assertEqual(self.q.get(jid)["state"], "waiting-library")
+        self.tries(jid, 1)
+        self.assertEqual(self.q.get(jid)["state"], "imported")
+
+    def test_a_conflict_after_a_link_was_recorded_keeps_retrying(self):
+        from media_inbox import imports
+        jid, _ = self.confirmed()
+        with self.q._write() as db:
+            db.execute("UPDATE files SET state='linking', published_device=1, published_inode=2 WHERE job_id=?",
+                       (jid,))
+        with patch("media_inbox.placement.place", side_effect=Conflict("Source changed")):
+            self.tries(jid, imports.PLACEMENT_TRIES * 2)
+        row = self.q.get(jid)
+        self.assertEqual((row["state"], row["review_reason"]), ("waiting-library", "placement-held"))

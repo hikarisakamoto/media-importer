@@ -48,7 +48,7 @@ first. Inside that process:
 | Listener | Accepts connections on port 8080. Only the gateway's address and `127.0.0.1` are served; any other peer is closed before a byte is read. | always |
 | Request threads | One per request: at most 8 from the gateway and 2 from `127.0.0.1` at once. One more gets `503 busy` without being read. | per request |
 | Engine poll | Reads every download the engine knows (`Driver.poll`), records progress, applies pause, resume, cancel and keep, and notices finished or failed transfers. | every second, with a five-second minimum between engine reads unless a control is waiting |
-| Processing | In order: the organiser (one finished or reviewed job per pass), the engine limits (sent again after an engine restart), the direct-link adapter, then the provider adapter. | every 5 seconds |
+| Processing | In order: the organiser (one finished or reviewed job per pass), the engine limits (sent again after an engine restart), the direct-link adapter, then the provider adapter. The two adapters run independently: an expected error in one does not skip the other. | every 5 seconds |
 | Backup | Copies the database once per daily slot. | every 30 seconds |
 | Health | Runs the six readiness checks, each in its own short-lived thread, and writes marker files. | every 30 seconds |
 | Relay | Only when the provider is enabled: serves private download grants to the engine, at most four streams at once. | per request |
@@ -90,6 +90,7 @@ methods, each of which checks the job's current state itself:
 | `resolving`, `pending-provider` or `waiting-space` to `downloading` | `Queue.reconcile` | the engine confirmed the transfer |
 | the same three to `waiting-space` | `Queue.prepare_dispatch` | the staging budget refused the reservation |
 | `resolving` to `failed` | `Queue.reject_source` | a source failed with a fixed code (for example `object-missing`, `unsafe-source`) |
+| `resolving` to `review` | `Queue.review_dispatch` | the dispatch of this one job met a conflict of its own (an unsafe staging folder, a transfer still in the engine); reason `dispatch-refused`, and the pass goes on with the next job |
 | `resolving`, `pending-provider`, `waiting-space` or `downloading` to `queued` or `failed` | `Queue.fail_attempt` | a transient failure; back-off from one minute to one hour with jitter, the eighth failure is `failed` with `retry-exhausted` |
 | `resolving` to `pending-provider` | `Queue.wait_provider` | the provider has not finished the item yet |
 | `downloading` to `link-expired` | `Queue.recheck_direct` | a direct download failed in a way that needs a fresh probe |
@@ -97,11 +98,11 @@ methods, each of which checks the job's current state itself:
 | `downloading` to `paused` and back | `pause`, `resume` controls | a person asked, or the engine reports the transfer paused |
 | `failed` to `queued` | `retry` control | a person asked |
 | `downloading`, `paused`, `link-expired` or `failed` to `review` | `keep` control | cancel while keeping the partial file |
-| any state of the map except `organising` to `cancelled` | `cancel` control | a person asked |
+| any state of the map except `organising` to `cancelled` | `cancel` control | a person asked; refused while the job is `verifying`, is held for the owner's check (a review or quarantine with a snapshot), or has a library plan (`waiting-library`) |
 | `pending-selection` to `resolving` | `torbox.TorBox.select` | the owner chose a file of a provider item |
 | `verifying`, `review`, `quarantine` to `review` or `quarantine` | `organise.Organiser` | after the inventory and validation of a finished download |
 | `review` to `organising`, or back to `review` | `imports.Imports.confirm` | the owner confirmed the plan, or it collides with an existing file |
-| `organising` to `imported`, `review` or `waiting-library` | `imports.Imports.run` | placement finished, met another version, or could not proceed |
+| `organising` to `imported`, `review` or `waiting-library` | `imports.Imports.run` | placement finished, met another version (`alternate-version`), or could not proceed and waits ten minutes (`placement-held`); the sixth try since the owner's confirmation that ends in a conflict with nothing placed drops the plan and returns to review (`placement-failed`), while a storage fault keeps retrying |
 | `review` or `quarantine` to `cancelled` | `organise.Organiser.held` | the owner discarded the last held file |
 
 A control (pause, resume, retry, cancel, keep) is first stored in the job's `control` column and then
@@ -120,7 +121,9 @@ written to the `events` table (job, time, from, to), and the API shows the last 
 3. **Reserve and dispatch.** Inside one transaction the staging budget admits the size and the job
    stores a dispatch intent (a random key that is also the engine's transfer id). Then the engine gets one
    `addUri` with the URL, the folder `/downloads/<job id>`, the file name `media.<extension>`,
-   `expected-size` and, when known, `expected-etag`.
+   `expected-size` and, when known, `expected-etag`. The download is added paused and started only after
+   the engine shows those values for it. None of this happens unless the engine has proven that it
+   enforces them ([contracts/engine-options.md](contracts/engine-options.md)); until then jobs wait.
 4. **Download.** The engine writes into the job's folder. The poll records progress. A finished transfer
    moves to `verifying` only if the engine's lengths, the file's size and the absence of the `.aria2`
    control file all agree.
@@ -130,7 +133,11 @@ written to the `events` table (job, time, from, to), and the API shows the last 
    only from an open file descriptor. Names are proposed with the `guessit` parser for the owner to confirm.
 6. **Review.** The job waits in `review` with a snapshot of the files' identities and digests. The owner
    confirms the proposed names or gives a title (and year, or season and episode). With
-   `IMPORT_AUTO_ACCEPT=true`, one validated video that is not a series is accepted without the form.
+   `IMPORT_AUTO_ACCEPT=true`, one validated video that is not a series is accepted without the form. Its
+   title is the provider's file label, brought into the title alphabet (other brackets become
+   parentheses, a colon ` -`, other symbols and control characters spaces) and cut to 120 characters at
+   a word boundary; when nothing usable is left, and for direct links, it is `Watch Later` and the last
+   eight characters of the job's id.
 7. **Place.** The confirmed plan is written to the `files` table first. Each file is then published under
    `/data/library/temporary/` by an exclusive hard link, or by a verified copy when the library is on
    another file system. An existing file is never replaced. The job ends `imported`.

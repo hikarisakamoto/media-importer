@@ -13,8 +13,9 @@ from .auth import COOKIE, Denied, Request, _cookie
 from .db import Admission, Capacity, Conflict, Duplicate, STATES
 from .direct import Held, Rejected, Retry
 from .inputs import Resubmit, torbox_ref
+from .providers import ProviderError
 from .rpc import RpcError
-from .security import parse, system_resolve, vet
+from .security import DestinationError, parse, system_resolve, vet
 from .share import preview
 
 MAX_BODY = 64 * 1024
@@ -29,6 +30,18 @@ ASSETS = {"/": ("index.html", "text/html"), "/inbox.js": ("inbox.js", "text/java
           "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
           "/icon.svg": ("icon.svg", "image/svg+xml"),
           "/inbox.css": ("inbox.css", "text/css")}
+DENIALS = {400: "bad-request", 401: "unauthorized", 403: "forbidden", 413: "body-too-large"}
+# Why a submission was refused. Each is a fixed string raised by the parser, the destination check or
+# the input store, never text from the link; docs/interface.md has one sentence per code.
+REFUSALS = frozenset({"invalid-input", "characters", "scheme", "credentials", "host", "port", "addon",
+                      "dns", "address", "unsupported-source", "invalid-selection", "provider-disabled"})
+
+
+class Refused(ValueError):
+    """A refused submission. The reason is one of REFUSALS, whatever the caller passes."""
+
+    def __init__(self, code="invalid-input"):
+        super().__init__(code if isinstance(code, str) and code in REFUSALS else "invalid-input")
 
 
 def account(auth, request, method, path, stream, length, *, catalogue=False):
@@ -111,8 +124,8 @@ class Jobs:
         try:
             return self._route(request, method, target, stream, length)
         except Denied as exc:
-            return exc.status, {"error": {400: "bad-request", 401: "unauthorized",
-                                          403: "forbidden", 413: "body-too-large"}[exc.status]}
+            # Any other status still gets a reply; a lookup error here would drop the connection.
+            return exc.status, {"error": DENIALS.get(exc.status, "denied")}
         except Duplicate as exc:
             return 409, {"duplicate_of": exc.job_id}
         except Capacity as exc:
@@ -127,6 +140,8 @@ class Jobs:
             return 404, {"error": "not-found"}
         except (Held, Resubmit, OSError, sqlite3.Error, RpcError):
             return 503, {"error": "unavailable"}
+        except Refused as exc:
+            return 422, {"error": "unsupported", "reason": exc.args[0]}
         except ValueError:
             return 422, {"error": "unsupported", "reason": "invalid-input"}
 
@@ -262,6 +277,19 @@ class Jobs:
             return 200, {"jobs": list(map(dict, rows))}
 
     def _submit(self, name, data, *, canary=False):
+        try:
+            return self._admit(name, data, canary)
+        except (Conflict, Resubmit):
+            raise  # their own replies: 409, 429 or 503
+        except ProviderError:
+            raise Refused("provider-disabled") from None
+        except ValueError as exc:
+            # Only a bare code from the parser or the input store is passed on; anything else is
+            # invalid-input.
+            coded = isinstance(exc, DestinationError) or type(exc) is ValueError
+            raise Refused(exc.args[0] if coded and len(exc.args) == 1 else "invalid-input") from None
+
+    def _admit(self, name, data, canary):
         category = data.pop("category", "auto")
         title = data.pop("title", "")
         if (not isinstance(category, str) or category not in CATEGORIES

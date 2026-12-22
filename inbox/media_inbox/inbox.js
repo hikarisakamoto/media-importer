@@ -75,19 +75,22 @@ const REASONS = {
   "collision": "Two files would get the same name.",
   "duplicate": "This video is already in the library.",
   "alternate-version": "Another version of this title is already in the library.",
-  "placement-held": "Adding to the library is on hold. The inbox tries again in 10 minutes."
+  "placement-held": "Adding to the library is on hold. The inbox tries again in 10 minutes.",
+  "dispatch-refused": "The download could not be started safely.",
+  "placement-failed": "Adding to the library kept failing. The owner can fix the title, confirm again or delete it."
 };
 // Refusals the server names in a reply ("reason", else "error"). Plain status words cover the rest.
 const REFUSALS = {
-  "invalid-input": "The link or IDs were not accepted. Check them and try again.",
+  "invalid-input": "The request was not accepted. Check the link, the category and the title.",
   "unsupported-source": "This kind of link is not supported. Use a direct file link or TorBox IDs.",
   "invalid-selection": "The item or file ID is not valid.",
   "characters": "The link has spaces or characters a link cannot have. Copy it again.",
-  "host": "The link's host name is not valid. Check the link.",
+  "host": "The link's host name is not a public name. Check the link.",
   "port": "The link uses a port the inbox does not allow.",
-  "scheme": "Only https links are accepted.",
+  "scheme": "The link must start with https:// (or http:// where this inbox allows it).",
   "credentials": "Links with a user name or password are not accepted.",
-  "addon": "This is a Stremio addon link, not a file. Use Copy video download link in Stremio.",
+  "addon": "This is a streaming add-on or playback link, not a file. In Stremio, use Copy video download link.",
+  "provider-disabled": "TorBox items are not accepted on this inbox. Use a direct file link.",
   "address": "The link points to a private address. Use a public link.",
   "dns": "The link's host name could not be found. Check the link.",
   "redirect": "The link redirects somewhere the inbox does not follow.",
@@ -97,6 +100,7 @@ const REFUSALS = {
   "queue-full": "The queue is full. Wait for some downloads to finish.",
   "provider-backoff": "TorBox asked the inbox to wait. Try again in a few minutes.",
   "busy": "The inbox is busy. Try again in a moment.",
+  "denied": "The inbox refused this request. Refresh and try again.",
   "body-too-large": "Too much was sent at once. Paste only the link.",
   "link-expired-resubmit": "The link has expired. Cancel this and add a fresh link.",
   "object-missing": "The file is no longer there. Check the link or the TorBox item.",
@@ -119,8 +123,9 @@ const CHECKS = {
 // The states in which the server accepts each job control the page offers: its own table of controls,
 // less the states where it then refuses one. It refuses to cancel "verifying" always and
 // "waiting-library" because the job's library plan is already written. A review or quarantine held for
-// the owner's check (it has a reason) is not cancellable either; one without a reason was set aside
-// before its files were checked, and only cancelling it can move it on. test_page.py checks all of this.
+// the owner's check is not cancellable either. A review the inbox set aside before its files were
+// checked (no reason, or a reason in SET_ASIDE) has no snapshot: the server refuses to inspect it, and
+// only cancelling it can move it on. test_page.py checks all of this.
 const CONTROLS = {
   "pause": ["downloading"],
   "resume": ["paused"],
@@ -128,7 +133,10 @@ const CONTROLS = {
   "cancel": ["queued", "resolving", "pending-selection", "pending-provider", "waiting-space", "downloading",
              "paused", "link-expired", "failed"]
 };
-const unchecked = job => ["review", "quarantine"].includes(job.state) && !job.review_reason;
+// Review reasons the server gives without a snapshot of the files (Queue.review_dispatch).
+const SET_ASIDE = ["dispatch-refused"];
+const unchecked = job => ["review", "quarantine"].includes(job.state) &&
+  (!job.review_reason || SET_ASIDE.includes(job.review_reason));
 const allowed = (action, job) => CONTROLS[action].includes(job.state) || (action === "cancel" && unchecked(job));
 // Only the table's own entries: a code such as "constructor" must not reach Object.prototype.
 const entry = (table, code) => typeof code === "string" && Object.prototype.hasOwnProperty.call(table, code) ?

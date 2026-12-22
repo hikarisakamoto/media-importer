@@ -35,6 +35,18 @@ There are no released images yet.
   (`media-inbox: dispatch failed (download-unguarded)`).
 - The RPC client tells an error answer from aria2 (`RpcRefused`) from no answer, keeping neither its code
   nor its message. It accepts aria2's error replies with status 400, 404 and 500.
+- A refused submission says why. `POST /api/v1/jobs` still answers `422` with `"error":"unsupported"`,
+  and `reason` now names a fixed code such as `dns`, `address`, `addon` or `unsupported-source` instead
+  of always `invalid-input`; a provider item sent while the provider is disabled is `provider-disabled`.
+  The codes and one sentence each are in `docs/interface.md` under "Refusal reasons", and the
+  command-line client prints that sentence.
+- Only refused sign-ins count towards the limit of ten in five minutes (`POST /api/v1/login` and
+  `/setup`). Successful ones no longer do, so a household signing in normally cannot lock everyone out.
+  The limit is still shared by all callers. The `login_attempts` table keeps its shape.
+- A database with a schema number this release cannot open, such as one written by a newer release,
+  stops `--serve` with one line that names both numbers, `media-inbox: database schema version 8 is not
+  supported: this release opens versions 0 to 7`, instead of `media-inbox: service unavailable`. The
+  exit status stays 1 and the database is left as it was.
 
 ### Removed
 
@@ -109,3 +121,30 @@ There are no released images yet.
 - A transfer in the engine that no job owns now always holds new downloads, fails the health check `aria2`
   and is logged when the count changes (`media-inbox: unowned transfers=<n> (engine-orphans)`). Before, it
   stopped dispatch only when the processing pass happened to run the poll itself, and showed nowhere.
+- A refusal raised inside a job route with a status the route wrapper had no word for would have closed
+  the connection without a reply. It now answers that status with `{"error":"denied"}`. No route
+  raises such a refusal today.
+- Sending the same pause, resume, retry or cancel again while it is still pending is answered `202` and
+  stores nothing new. Before, the repeat was refused with `409 invalid-state`, although the first request
+  was stored and still carried out. A different control over a pending one is still `409`.
+- One job whose dispatch meets a conflict of its own, such as a staging folder that is a symbolic link
+  or a transfer still in the engine, no longer stops the processing pass for every later job and for
+  the provider adapter. That job goes to `review` with the reason `dispatch-refused`, one line
+  `media-inbox: job <id> needs review (dispatch-refused)` is logged, and the pass goes on. The direct
+  and provider passes now run independently, so an engine, disk or database fault in one does not skip
+  the other.
+- A placement that keeps failing with a conflict, such as a file that changed after the owner confirmed
+  it, no longer bounces between `organising` and `waiting-library` for ever. When the sixth try since the
+  confirmation ends that way with nothing placed, the plan is dropped and the job returns to `review` with
+  the reason `placement-failed`, where it can be fixed, confirmed again or discarded. Storage faults
+  still retry for as long as they last. The tries are counted from the job's events; nothing new is
+  stored.
+- With `IMPORT_AUTO_ACCEPT=true`, a provider file whose label has brackets, a colon, an exclamation mark
+  or more than 120 characters keeps a recognisable title. The label is brought into the title alphabet
+  (other brackets become parentheses, a colon ` -`, other symbols spaces) and cut at a word boundary,
+  instead of being replaced by `Watch Later` and eight characters of the job id; that name is now used
+  only when nothing usable is left.
+- The page has words for the new codes: `dispatch-refused` and `placement-failed` on a job,
+  `provider-disabled` and `denied` in a reply. A review set aside as `dispatch-refused` offers Cancel, the
+  one control the server accepts for it, instead of Inspect, which it refuses. The page's sentences for
+  refused links now agree with the table in `docs/interface.md`.
