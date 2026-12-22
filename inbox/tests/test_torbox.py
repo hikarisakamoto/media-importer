@@ -3,10 +3,8 @@ import ipaddress
 import json
 import tempfile
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier
 from unittest.mock import Mock
 from urllib.parse import quote
 
@@ -25,6 +23,9 @@ URL = "https://cdn.example.org/file?signature=temporary-canary"
 ENV = dict(PUBLIC_ORIGIN="https://inbox.example.org", LIBRARY_ID="1" * 32,
            TORBOX_AUTH="query", TORBOX_LIFETIME_SECONDS="3600", TORBOX_SPLITS="4",
            RELAY_BIND="10.90.1.3", RELAY_PEER="10.90.1.2")
+# The private URL the relay grants for one transfer; the engine gets only this.
+LOCAL = security.Vetted(security.Destination("http", "127.0.0.1", 6801, "/grant-fixture"),
+                        (ipaddress.ip_address("127.0.0.1"),))
 
 
 class Fixture(unittest.TestCase):
@@ -50,8 +51,10 @@ class Fixture(unittest.TestCase):
         self.api = Mock(side_effect=self.reply)
         self.tag = '"stable"'
         self.send = Mock(side_effect=self.probe)
-        self.worker = TorBox(self.inputs, self.driver, Settings.from_env(ENV), secret=self.secret,
-                             api=self.api, resolve=lambda *_: ["1.1.1.1"], send=self.send)
+        self.relay = Mock(name="relay")
+        self.relay.issue.return_value = LOCAL
+        self.worker = TorBox(self.inputs, self.driver, Settings.from_env(ENV), relay=self.relay,
+                             secret=self.secret, api=self.api, resolve=lambda *_: ["1.1.1.1"], send=self.send)
 
     def reply(self, target, headers):
         data = self.item if "/mylist?" in target else self.url
@@ -90,14 +93,17 @@ class Fixture(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 Settings.from_env({**ENV, field: value})
 
-    def test_only_cdn_reaches_rpc(self):
+    def test_only_the_relay_grant_reaches_rpc(self):
         self.worker.tick()
         self.assertEqual(self.api.call_args_list[0].args[1], {"Authorization": "Bearer " + KEY})
         target, headers = self.api.call_args.args
         self.assertEqual(headers, {})
         self.assertEqual(target, "/v1/api/torrents/requestdl?torrent_id=7&file_id=0&token=" + quote(KEY))
+        (jid, upstream, size, tag, deadline), = [call.args for call in self.relay.issue.call_args_list]
+        self.assertEqual((jid, upstream.destination.url, size, tag, deadline),
+                         (self.jid, URL, 20, self.tag, self.now + 3600))
         method, urls, opts = self.rpc.call.call_args.args
-        self.assertEqual((method, urls, opts["out"]), ("addUri", [URL], "media.mp4"))
+        self.assertEqual((method, urls, opts["out"]), ("addUri", [LOCAL.destination.url], "media.mp4"))
         self.assertEqual((opts["split"], opts["max-connection-per-server"]), ("4", "4"))
         self.assertNotIn(KEY, repr(opts))
         for path in self.root.glob("db*"):
@@ -116,7 +122,7 @@ class Fixture(unittest.TestCase):
 
     def test_encoded_key_never_reaches_probe(self):
         for index, value in enumerate((KEY, quote(KEY), quote(quote(KEY)))):
-            self.url = URL + value
+            self.url = "https://cdn.example.org/" + value + "?signature=temporary-canary"
             self.item["id"] = 7 + index
             jid = self.jid if not index else self.inputs.torbox(7 + index, 0, submitter="test")
             self.worker.tick()
@@ -164,7 +170,8 @@ class Fixture(unittest.TestCase):
         self.worker.tick()
         self.assertEqual(self.q.get(self.jid)["next_attempt_at"], self.now + 900)
         self.now += 899
-        TorBox(self.inputs, self.driver, self.worker.settings, secret=self.secret, api=self.api).tick()
+        TorBox(self.inputs, self.driver, self.worker.settings, relay=self.relay, secret=self.secret,
+               api=self.api).tick()
         self.api.assert_called_once()
         self.send.assert_not_called()
 
@@ -261,59 +268,6 @@ class Fixture(unittest.TestCase):
         self.worker.tick()
         self.api.assert_called_once()
         self.assertEqual(self.q.get(self.jid)["state"], "cancelled")
-        self.rpc.call.assert_not_called()
-
-    def test_only_latest_unexpired_lookup_can_start_work(self):
-        remote = self.worker.remote = Mock(return_value=None)
-        value = "a" * 40
-        old = self.worker.prepare_remote(value)["confirm"]
-        current = self.worker.prepare_remote(value)["confirm"]
-        with self.assertRaises(ValueError):
-            self.worker.prepare_remote(value, confirm=old)
-        self.now += 300
-        with self.assertRaises(ValueError):
-            self.worker.prepare_remote(value, confirm=current)
-        self.assertEqual([c.args[0] for c in remote.call_args_list], ["lookup", "lookup"])
-
-    def test_concurrent_confirmation_claims_once(self):
-        value = "b" * 40
-        self.worker.remote = Mock(return_value=None)
-        confirm = self.worker.prepare_remote(value)["confirm"]
-        both = Barrier(2, timeout=5)
-
-        def remote(action, *_):
-            if action == "lookup":
-                both.wait()
-                return None
-            return 7
-
-        self.worker.remote.side_effect = remote
-        with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(lambda _: self.worker.prepare_remote(value, confirm=confirm), range(2)))
-        self.assertCountEqual([row["result"] for row in results], ["found", "unknown"])
-        self.assertEqual([c.args[0] for c in self.worker.remote.call_args_list].count("create"), 1)
-
-    def test_lost_create_is_lookup_only_across_restart(self):
-        digest = "a" * 40
-        magnet = "magnet:?xt=urn:btih:" + digest.upper() + "&tr=private-canary"
-        def remote(action, kind, value, headers):
-            self.assertEqual((kind, value), ("torrent", digest))
-            if action == "create":
-                raise TimeoutError
-        transport = self.worker.remote = Mock(side_effect=remote)
-        lookup = self.worker.prepare_remote(magnet)
-        self.assertEqual(lookup["result"], "consent-required")
-        with self.assertRaises(ValueError):
-            self.worker.prepare_remote("b" * 40, confirm=lookup["confirm"])
-        self.assertEqual(self.worker.prepare_remote(digest, confirm=lookup["confirm"])["result"], "unknown")
-        worker = TorBox(Inputs(Queue(self.root / "db")), self.driver, self.worker.settings,
-                        api=self.api, remote=transport, secret=self.secret)
-        self.assertEqual(worker.prepare_remote(magnet, confirm=lookup["confirm"])["result"], "unknown")
-        transport.side_effect = lambda *_: 23
-        self.assertEqual(worker.prepare_remote(digest, confirm=lookup["confirm"])["source"],
-                         {"type": "torbox", "kind": "torrent", "item": 23})
-        self.assertEqual([c.args[0] for c in transport.call_args_list].count("create"), 1)
-        self.assertNotIn(b"private-canary", (self.root / "db").read_bytes())
         self.rpc.call.assert_not_called()
 
     def test_a_stored_web_download_is_never_looked_up_as_a_torrent(self):
@@ -452,7 +406,8 @@ class Fixture(unittest.TestCase):
         self.now += 899
         with self.assertRaises(Held):
             self.worker.catalogue()
-        restarted = TorBox(self.inputs, self.driver, configured, secret=self.secret, api=self.api)
+        restarted = TorBox(self.inputs, self.driver, configured, relay=self.relay, secret=self.secret,
+                           api=self.api)
         with self.assertRaises(Held):
             restarted.catalogue()
         self.api.assert_called_once()
@@ -575,18 +530,16 @@ class Fixture(unittest.TestCase):
 
     def test_refused_probe_statuses_spend_one_retry_each(self):
         item = 7
-        for relay in (None, Mock()):
-            self.worker.relay = relay
-            for status in (401, 403, 404, 410):
-                with self.subTest(relay=relay is not None, status=status):
-                    jid = self.jid if item == 7 else self.inputs.torbox(item, 0, submitter="test")
-                    self.item["id"], item = item, item + 1
-                    self.send.side_effect = lambda *_: Probe(status)
-                    self.worker.tick()
-                    job = self.q.get(jid)
-                    self.assertEqual((job["state"], job["attempts"], job["last_error_code"]), ("queued", 1, None))
-                    self.assertEqual(job["next_attempt_at"], self.now + 60)
-        relay.issue.assert_not_called()
+        for status in (401, 403, 404, 410):
+            with self.subTest(status=status):
+                jid = self.jid if item == 7 else self.inputs.torbox(item, 0, submitter="test")
+                self.item["id"], item = item, item + 1
+                self.send.side_effect = lambda *_: Probe(status)
+                self.worker.tick()
+                job = self.q.get(jid)
+                self.assertEqual((job["state"], job["attempts"], job["last_error_code"]), ("queued", 1, None))
+                self.assertEqual(job["next_attempt_at"], self.now + 60)
+        self.relay.issue.assert_not_called()
         self.rpc.call.assert_not_called()
 
     def test_deadline_passing_at_the_grant_retries_and_recovers(self):
@@ -623,36 +576,30 @@ class Fixture(unittest.TestCase):
         relay.issue.assert_called_once()
         self.rpc.call.assert_not_called()
 
-    def test_relay_mode_caps_connections_over_all_engine_rows(self):
-        local = security.Vetted(security.Destination("http", "127.0.0.1", 6801, "/grant-fixture"),
-                                (ipaddress.ip_address("127.0.0.1"),))
+    def test_relay_caps_connections_over_all_engine_rows(self):
         cases = ((4, (), 4), (4, ("active",), None), (4, ("waiting",), None), (2, ("active",), 2),
                  (2, ("active", "waiting"), None), (3, ("waiting",), 1), (3, ("active", "active"), None),
                  (1, ("active", "waiting", "active"), 1), (1, ("active",) * 4, None),
                  (4, ("paused", "complete", "error", "removed"), 4))
-        for relayed in (True, False):
-            for splits, statuses, expected in cases:
-                with self.subTest(relay=relayed, splits=splits, rows=statuses):
-                    self.setUp()  # a fresh queue and engine for every case
-                    self.worker.settings = replace(self.worker.settings, torbox_splits=splits)
-                    relay = Mock()
-                    relay.issue.return_value = local
-                    self.worker.relay = relay if relayed else None
-                    with self.q._write() as db:  # leave the relay's limit as the only one in play
-                        db.execute("INSERT OR REPLACE INTO settings VALUES('max_concurrent','10')")
-                    self.driver.poll()  # as above: the rows added next belong to no job of this fixture
-                    self.rpc.snapshot.return_value.update(
-                        {f"row{n}": {"status": status, "dir": f"/downloads/other{n}"}
-                         for n, status in enumerate(statuses)})
-                    self.worker.tick()
-                    if relayed and expected is None:
-                        self.api.assert_not_called()
-                        relay.issue.assert_not_called()
-                        self.rpc.call.assert_not_called()
-                        job = self.q.get(self.jid)
-                        self.assertEqual((job["state"], job["attempts"]), ("resolving", 0))
-                        continue
-                    wanted = str(expected if relayed else splits)  # without a relay the setting stands
-                    method, urls, opts = self.rpc.call.call_args.args
-                    self.assertEqual(urls, [local.destination.url if relayed else URL])
-                    self.assertEqual((opts["split"], opts["max-connection-per-server"]), (wanted, wanted))
+        for splits, statuses, expected in cases:
+            with self.subTest(splits=splits, rows=statuses):
+                self.setUp()  # a fresh queue and engine for every case
+                self.worker.settings = replace(self.worker.settings, torbox_splits=splits)
+                with self.q._write() as db:  # leave the relay's limit as the only one in play
+                    db.execute("INSERT OR REPLACE INTO settings VALUES('max_concurrent','10')")
+                self.driver.poll()  # as above: the rows added next belong to no job of this fixture
+                self.rpc.snapshot.return_value.update(
+                    {f"row{n}": {"status": status, "dir": f"/downloads/other{n}"}
+                     for n, status in enumerate(statuses)})
+                self.worker.tick()
+                if expected is None:
+                    self.api.assert_not_called()
+                    self.relay.issue.assert_not_called()
+                    self.rpc.call.assert_not_called()
+                    job = self.q.get(self.jid)
+                    self.assertEqual((job["state"], job["attempts"]), ("resolving", 0))
+                    continue
+                wanted = str(expected)
+                method, urls, opts = self.rpc.call.call_args.args
+                self.assertEqual(urls, [LOCAL.destination.url])
+                self.assertEqual((opts["split"], opts["max-connection-per-server"]), (wanted, wanted))

@@ -43,6 +43,9 @@ There are no released images yet.
   sections of the providers file are ignored whatever they hold, so an existing file keeps loading;
   delete them when convenient. The database column `jobs.auth_profile` stays and is no longer written
   or read by the worker.
+- The routes `POST /api/v1/torbox/lookup` and `POST /api/v1/torbox/create`. They always answered `503`:
+  the service never creates or looks up items at the provider. They now answer `400` like any other
+  unknown provider route. The tables `provider_creates` and `provider_consent` stay in the schema, unused.
 
 ### Added
 

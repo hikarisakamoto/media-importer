@@ -228,13 +228,13 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.get("jobs/" + ident)["state"], "queued")
         self.assertNotIn("auth_profile", self.get("jobs/" + ident))
 
-    def test_remote_consent_owner_only(self):
+    def test_provider_routes_owner_only(self):
         adapter = self.api.torbox = Mock()
         def send(path, data, actor):
             body = json.dumps(data).encode()
             return self.api.handle(actor, "POST", "/api/v1/torbox/" + path, io.BytesIO(body), len(body))
         value = {"value": "a" * 40}
-        for path in ("lookup", "create", "files", "select", "catalogue"):
+        for path in ("files", "select", "catalogue"):
             self.assertEqual(send(path, value, self.device)[0], 403)
         self.assertFalse(adapter.mock_calls)
         self.assertEqual(send("catalogue", value, self.owner)[0], 400)
@@ -243,14 +243,13 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.api.handle(self.owner, "POST", "/api/v1/torbox/catalogue",
                                          io.BytesIO(), 0), (200, adapter.catalogue.return_value))
         adapter.catalogue.assert_called_once_with()
-        self.assertEqual(send("create", value, self.owner)[0], 400)
-        adapter.prepare_remote.return_value = {"result": "consent-required", "confirm": "fixture"}
-        self.assertEqual(send("lookup", value, self.owner)[0], 200)
-        adapter.prepare_remote.return_value = {"result": "unknown"}
-        self.assertEqual(send("create", {**value, "confirm": "fixture"}, self.owner)[0], 202)
         adapter.choices.return_value = {"files": []}
         self.assertEqual(send("files", {"job_id": "job"}, self.owner)[0], 200)
         self.assertEqual(send("select", {"job_id": "job", "source": {}}, self.owner)[0], 202)
+        # The provider items are never created or looked up from here: no such route.
+        for path, data in (("lookup", value), ("create", {**value, "confirm": "fixture"})):
+            self.assertEqual(send(path, data, self.owner), (400, {"error": "bad-request"}))
+        self.assertEqual([call[0] for call in adapter.mock_calls], ["catalogue", "choices", "select"])
 
     def test_submit_race_history_and_controls(self):
         data = dict(url=URL, title="CANARY", category="movie")

@@ -188,8 +188,11 @@ What the database holds, and what it does not:
   and a PBKDF2-SHA256 verifier (600,000 iterations).
 - Errors are fixed codes such as `object-missing` or `retry-exhausted`. No URL, provider reply text or
   exception text is stored or logged.
-- Some columns are never written by the current code, and two tables belong to a feature the service
-  does not offer. They stay, so that the schema does not change.
+- Some columns are never written or read: `jobs.kind`, `jobs.last_error_text`, `jobs.target_path`,
+  `files.parsed`, `files.tmdb` and `events.detail`. `jobs.auth_profile` may hold a name in an older
+  database and is no longer read. The tables `provider_creates` and `provider_consent` are unused: the
+  inbox never creates or looks up items at the provider. All of these stay, so that the schema does not
+  change.
 
 Kept in memory only, and lost on restart by design: relay grants, the short-lived confirmation tokens for
 removing files, and the key that signs those tokens.

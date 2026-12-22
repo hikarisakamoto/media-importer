@@ -423,13 +423,3 @@ curl -s -b cookies.txt https://media.example.test/api/v1/torbox/select -H 'Conte
   -H 'Origin: https://media.example.test' \
   -d '{"job_id":"01JABCDEFGHJKMNPQRSTVWXYZ0","source":{"type":"torbox","kind":"torrent","item":17,"file":3}}'
 ```
-
-### `POST /api/v1/torbox/lookup` and `POST /api/v1/torbox/create`
-
-**Currently always unavailable** (`503 {"error":"unavailable"}`): creating or looking up items at the
-provider is not part of the packaged service. The bodies are `{"value"}` and `{"value","confirm"}`.
-
-```sh
-curl -s -b cookies.txt https://media.example.test/api/v1/torbox/lookup -H 'Content-Type: application/json' \
-  -H 'Origin: https://media.example.test' -d '{"value":"<hash>"}'
-```

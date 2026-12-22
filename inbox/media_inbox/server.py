@@ -182,12 +182,6 @@ class Jobs:
             if path == "/torbox/catalogue" and not length:
                 return 200, self.torbox.catalogue()
             data = _body(stream, length)
-            if path == "/torbox/lookup" and set(data) == {"value"}:
-                return 200, self.torbox.prepare_remote(data["value"])
-            if (path == "/torbox/create" and set(data) == {"value", "confirm"}
-                    and isinstance(data["confirm"], str)):
-                result = self.torbox.prepare_remote(**data)
-                return (202 if result["result"] == "unknown" else 200), result
             if not isinstance(data.get("job_id"), str):
                 raise Denied(400)
             if path == "/torbox/files" and set(data) == {"job_id"}:
