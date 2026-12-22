@@ -419,7 +419,9 @@ inbox waits at least a minute, and these routes answer `503` meanwhile.
 Any signed-in caller, no body. The video files of up to 50 items of the provider account (one list
 request with `limit=50`), as `200 {"files":[{"item","file","size","digest"}],"limited":<bool>}`. `limited`
 is true when the list was full. `digest` is the SHA-256 of the file's name; names themselves are not
-returned. The clients compare these digests with what they decoded locally.
+returned. The clients compare these digests with what they decoded locally. One provider listing answers
+every request to this route and to `catalogue` for 30 seconds, whoever asks, so an item added at the
+provider can take that long to appear; a refused or failed listing is not kept.
 
 ```sh
 curl -s -X POST https://media.example.test/api/v1/torbox/matches -H "Authorization: Bearer $TOKEN"

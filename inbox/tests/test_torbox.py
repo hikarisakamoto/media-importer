@@ -15,7 +15,7 @@ from media_inbox.direct import Held, Probe, Rejected, Retry
 from media_inbox.inputs import Inputs
 from media_inbox.relay import Relay
 from media_inbox.settings import ConfigError, Settings
-from media_inbox.torbox import TorBox
+from media_inbox.torbox import CATALOGUE_FOR, TorBox
 
 
 KEY = "synthetic-account+canary"
@@ -290,6 +290,7 @@ class Fixture(unittest.TestCase):
     # -- catalogue: one bounded listing, identifiers and name digests only --------------------
 
     def listing(self, *items, data=None):
+        self.now += CATALOGUE_FOR    # a new provider state is asked for after the kept listing has lapsed
         reply = list(items) if data is None else data
         self.api.side_effect = lambda *_: (200, "", json.dumps(dict(success=True, data=reply)).encode())
 
@@ -332,6 +333,33 @@ class Fixture(unittest.TestCase):
             for value in (b"filename-canary", b"notes-canary", b"Canary (2012)", b"cover-canary",
                           KEY.encode(), quote(KEY).encode()):
                 self.assertNotIn(value, path.read_bytes())
+
+    def test_catalogue_is_listed_once_for_requests_close_together(self):
+        self.listing(self.video(7))
+        first = self.worker.catalogue()
+        self.listing_changes(self.video(7), self.video(8))
+        self.now += CATALOGUE_FOR - 1
+        self.assertEqual(self.worker.catalogue(), first)
+        self.assertEqual(self.api.call_count, 1)             # the second request made no provider call
+        self.driver.gate = lambda *_: False                  # a closed gate is not answered from the kept listing
+        with self.assertRaises(Held):
+            self.worker.catalogue()
+        self.driver.gate = lambda *_: True
+        self.now += 1
+        self.assertEqual([row["item"] for row in self.worker.catalogue()["files"]], [7, 8])
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_catalogue_fault_is_not_kept(self):
+        self.now += CATALOGUE_FOR
+        self.api.side_effect = lambda *_: (500, "", b"")
+        with self.assertRaises(Retry):
+            self.worker.catalogue()
+        self.listing_changes(self.video(7))
+        self.assertEqual(len(self.worker.catalogue()["files"]), 1)
+
+    def listing_changes(self, *items):
+        """The provider's list changes; the clock does not move."""
+        self.api.side_effect = lambda *_: (200, "", json.dumps(dict(success=True, data=list(items))).encode())
 
     def test_catalogue_digest_is_the_exact_basename(self):
         name = "North Wind (2012) [CANARY].mkv"
@@ -402,7 +430,7 @@ class Fixture(unittest.TestCase):
         self.api.side_effect = lambda *_: (429, "900", b"")
         with self.assertRaises(Retry):
             self.worker.catalogue()
-        self.listing(self.item)
+        self.listing_changes(self.item)
         self.now += 899
         with self.assertRaises(Held):
             self.worker.catalogue()
