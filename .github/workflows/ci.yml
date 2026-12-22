@@ -119,6 +119,18 @@ jobs:
       - name: Test the built image
         run: engine/tests/test_image.sh media-importer-ci-engine
 
+  pair:
+    name: Inbox and engine pair on real images
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build both images and a stock aria2, then run the pair test on an internal network
+        run: tests/integration/pair_test.sh
+
   release-scripts:
     name: Release scripts
     if: ${{ !github.event.repository.private }}

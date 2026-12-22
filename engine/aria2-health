@@ -1,9 +1,12 @@
 #!/bin/sh
+# Healthy only when aria2 answers over RPC and lists expected-size among its global options. A stock aria2
+# answers too, but lacks the option and would run downloads without the reservation guard
+# (docs/contracts/engine-options.md, "Proving that an engine supports the options").
 # BusyBox ash printf is a builtin. Only the socket address goes to nc's argv.
 set -eu
 s=$(cat /run/secrets/aria2_rpc_secret)
 case "$s" in *[!0-9a-fA-F]*) exit 1;; esac
 [ "${#s}" = 64 ] || exit 1
-body=$(printf '{"jsonrpc":"2.0","id":"hc","method":"aria2.getVersion","params":["token:%s"]}' "$s")
+body=$(printf '{"jsonrpc":"2.0","id":"hc","method":"aria2.getGlobalOption","params":["token:%s"]}' "$s")
 printf 'POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1:6800\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: %s\r\n\r\n%s' \
-    "${#body}" "$body" | nc -w 4 127.0.0.1 6800 | grep -q '"version"'
+    "${#body}" "$body" | nc -w 4 127.0.0.1 6800 | grep -q '"expected-size":"[0-9]'

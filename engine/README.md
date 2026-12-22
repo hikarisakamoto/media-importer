@@ -18,7 +18,9 @@ default) aria2 behaves as upstream. The exact contract for clients is
 [`docs/contracts/engine-options.md`](../docs/contracts/engine-options.md).
 
 The entrypoint passes both options on aria2's command line, so a binary without the patch refuses to start
-instead of running without the guard.
+instead of running without the guard. Over JSON-RPC a stock aria2 accepts the options silently and ignores
+them, so the image's health check `aria2-health` asks the running engine for its global options and passes
+only when `expected-size` is listed; the inbox checks the same before it sends any download.
 
 Other build choices, with reasons, are in the header of the [`Dockerfile`](Dockerfile): OpenSSL instead of
 GnuTLS (certificate Extended Key Usage), and BitTorrent, Metalink, XML-RPC and SQLite compiled out.
@@ -35,12 +37,18 @@ match the checksum. `IMAGE_SOURCE`, `IMAGE_REVISION` and `IMAGE_VERSION` fill th
 and are empty by default.
 
 The test [`tests/test_image.sh`](tests/test_image.sh) proves the built image accepts both options and that a
-stock aria2 refuses them:
+stock aria2 refuses them, and that `aria2-health` passes against the built engine and fails against a running
+stock aria2:
 
 ```sh
 engine/tests/test_image.sh                    # builds engine/ first
 engine/tests/test_image.sh my-engine:tag      # tests an image that is already built
 ```
+
+[`../tests/integration/pair_test.sh`](../tests/integration/pair_test.sh) runs the inbox's own code against
+this image and against a stock aria2 on a Docker network with no route out, with a local HTTP source. It
+starts `aria2c` directly with the image's configuration instead of through the entrypoint, which would wait
+for an egress proof that no test host writes.
 
 ## Running it
 

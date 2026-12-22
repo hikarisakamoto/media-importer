@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from media_inbox import rpc
-from media_inbox.rpc import Rpc, RpcError
+from media_inbox.rpc import Rpc, RpcError, RpcRefused, Unguarded
 
 SECRET = secrets.token_hex(32)
 URL = "https://files.example.org/video?token=CANARY"
@@ -75,11 +75,12 @@ class RpcTestCase(unittest.TestCase):
     def lists(self, active=(), waiting=(), stopped=()) -> Rpc:
         return self.result([[list(active)], [list(waiting)], [list(stopped)]])
 
-    def assertFails(self, call, *args):
+    def assertFails(self, call, *args, kind=RpcError, **keywords):
         with self.assertRaises(RpcError) as caught:
-            call(*args)
+            call(*args, **keywords)
         error = caught.exception
-        self.assertEqual((str(error), error.args), ("aria2 rpc failed", ("aria2 rpc failed",)))
+        self.assertIs(type(error), kind)
+        self.assertEqual((str(error), error.args), (kind.text, (kind.text,)))
         self.assertIsNone(error.__cause__)
         self.assertIsNone(error.__context__)
         text = "".join(traceback.format_exception(error))
@@ -127,11 +128,32 @@ class CallTests(RpcTestCase):
             with self.subTest(arguments=arguments[1:]):
                 self.assertFails(Rpc, *arguments)
 
+    def test_an_answered_error_is_a_refusal_without_its_text(self):
+        leak = f"Unauthorized token:{SECRET} for {URL}"
+        replies = {  # aria2 sends 400 when the method failed, 404 for an unknown method, 500 otherwise
+            "http-400": lambda r: http(envelope(r, error={"code": 1, "message": leak}), "400 Bad Request"),
+            "http-404": lambda r: http(envelope(r, error={"code": -32601, "message": leak}), "404 Not Found"),
+            "http-500": lambda r: http(envelope(r, error={"code": -32603, "message": leak}),
+                                       "500 Internal Server Error"),
+            "http-200": lambda r: http(envelope(r, error={"code": 1, "message": leak})),
+            "no-message": lambda r: http(envelope(r, error={"code": 1}), "400 Bad Request"),
+        }
+        for name, make in replies.items():
+            with self.subTest(reply=name):
+                client = self.peer(lambda request, out, make=make: out.write(make(request)))
+                self.assertFails(client.call, "addUri", [URL], kind=RpcRefused)
+                self.assertEqual(len(self.requests), 1)
+
     def test_peer_errors_are_generic(self):
         leak = f"Unauthorized token:{SECRET} for {URL}"
         replies = {
-            "rpc-error": lambda r: http(envelope(r, error={"code": 1, "message": leak})),
-            "http-400": lambda r: http(envelope(r, error={"code": 1, "message": leak}), "400 Bad Request"),
+            "error-without-code": lambda r: http(envelope(r, error={"message": leak}), "400 Bad Request"),
+            "error-text-code": lambda r: http(envelope(r, error={"code": "1", "message": leak}), "400 Bad Request"),
+            "error-not-object": lambda r: http(envelope(r, error=leak), "400 Bad Request"),
+            "error-other-id": lambda r: http(json.dumps({"jsonrpc": "2.0", "id": None,
+                                                         "error": {"code": -32700, "message": leak}}), "500 Error"),
+            "result-on-400": lambda r: http(envelope(r, result="OK"), "400 Bad Request"),
+            "http-401": lambda r: http(envelope(r, error={"code": 1, "message": leak}), "401 Unauthorized"),
             "redirect": lambda r: http("", "302 Found", "Location: http://127.0.0.1:1/\r\nContent-Length: 0\r\n"),
             "error-and-result": lambda r: http(envelope(r, result="OK", error={"code": 1, "message": leak})),
             "no-result": lambda r: http(envelope(r)),
@@ -210,6 +232,119 @@ class CallTests(RpcTestCase):
         with socket.create_server(("127.0.0.1", 0)) as listener:
             port = listener.getsockname()[1]
         self.assertFails(Rpc(SECRET, "127.0.0.1", port).call, "getVersion")
+
+
+class GuardTests(RpcTestCase):
+    def engine(self, globals_, held=None, started=None):
+        """A peer that answers getGlobalOption, getOption and unpause like aria2 would."""
+        def answer(request, out):
+            method, params = request["method"], request["params"][1:]
+            if method == "aria2.getGlobalOption":
+                reply = globals_() if callable(globals_) else globals_
+            elif method == "aria2.getOption":
+                reply = held
+            elif method == "aria2.unpause":
+                reply = params[0] if started is None else started
+            else:
+                reply = None
+            if isinstance(reply, RpcRefused):
+                out.write(http(envelope(request, error={"code": 1, "message": URL}), "400 Bad Request"))
+            else:
+                out.write(http(envelope(request, result=reply)))
+        return self.peer(answer)
+
+    def methods(self):
+        return [request["method"].removeprefix("aria2.") for _, request in self.requests]
+
+    def test_guard_is_proven_by_the_global_option(self):
+        client = self.engine({"expected-size": "0", "expected-etag": "", "split": "4"})
+        self.assertIsNone(client.ensure_guard())
+        (_, request), = self.requests
+        self.assertEqual((request["method"], request["params"]), ("aria2.getGlobalOption", [f"token:{SECRET}"]))
+
+    def test_engines_without_the_option_are_unguarded(self):
+        for options in ({"split": "4"}, {"expected-etag": ""}, {"expected-size": 0}, {"expected-size": ""},
+                        {"expected-size": "-1"}, ["expected-size"], "expected-size", None):
+            with self.subTest(options=options):
+                self.assertFails(self.engine(options).ensure_guard, kind=Unguarded)
+
+    def test_a_positive_answer_is_reused_and_a_negative_never(self):
+        now, answers = [100.0], [{"expected-size": "0"}]
+        server = self.engine(lambda: answers[0])
+        client = Rpc(SECRET, "127.0.0.1", server._port, clock=lambda: now[0])
+        client.ensure_guard()
+        client.ensure_guard()
+        now[0] += rpc.PROVEN_FOR - 1
+        client.ensure_guard()
+        self.assertEqual(len(self.requests), 1)  # no round trip while the proof is recent
+        client.ensure_guard(fresh=True)
+        self.assertEqual(len(self.requests), 2)
+        now[0] += rpc.PROVEN_FOR
+        client.ensure_guard()
+        self.assertEqual(len(self.requests), 3)
+        answers[0] = {}
+        self.assertFails(client.ensure_guard, fresh=True, kind=Unguarded)
+        self.assertFails(client.ensure_guard, kind=Unguarded)  # asked again, not taken from memory
+        self.assertEqual(len(self.requests), 5)
+        answers[0] = RpcRefused()
+        self.assertFails(client.ensure_guard, kind=RpcRefused)
+        answers[0] = {"expected-size": "0"}
+        client.ensure_guard()
+        self.assertEqual(len(self.requests), 7)
+
+    def test_an_outage_forgets_the_proof(self):
+        now = [0.0]
+        server = self.engine({"expected-size": "0"})
+        client = Rpc(SECRET, "127.0.0.1", server._port, clock=lambda: now[0])
+        client.ensure_guard()
+        with mock.patch.object(rpc, "_post", side_effect=OSError):
+            self.assertFails(client.ensure_guard, fresh=True)
+        client.ensure_guard()
+        self.assertEqual(len(self.requests), 2)
+
+    def test_download_is_started_only_with_its_reservation(self):
+        gid = "00000000000000aa"
+        sent = {"gid": gid, "expected-size": "1048576", "expected-etag": '"v1"', "pause": "true"}
+        client = self.engine({}, held={"expected-size": "1048576", "expected-etag": '"v1"', "dir": "/downloads/a"})
+        self.assertIsNone(client.start_guarded(gid, sent))
+        self.assertEqual(self.methods(), ["getOption", "unpause"])
+        self.assertEqual([request["params"] for _, request in self.requests], [[f"token:{SECRET}", gid]] * 2)
+
+    def test_download_without_its_reservation_stays_paused(self):
+        gid = "00000000000000aa"
+        size, tag = {"expected-size": "10"}, {"expected-etag": '"v1"'}
+        cases = {  # options sent, options the engine holds
+            "stock-engine": (size | tag, {"dir": "/downloads/a"}),
+            "size-differs": (size, {"expected-size": "11"}),
+            "size-off": (size, {"expected-size": "0"}),
+            "tag-missing": (size | tag, size),
+            "tag-differs": (size | tag, size | {"expected-etag": '"v2"'}),
+            "number-sent": ({"expected-size": 10}, {"expected-size": "0"}),
+            "zero-sent": ({"expected-size": "0"}, {"expected-size": "0"}),
+            "nothing-sent": ({}, {"expected-size": "0"}),
+            "not-an-object": (size, ["expected-size", "10"]),
+        }
+        for name, (sent, held) in cases.items():
+            with self.subTest(case=name):
+                client = self.engine({"expected-size": "0"}, held=held)
+                client.ensure_guard()
+                self.assertFails(client.start_guarded, gid, sent, kind=Unguarded)
+                self.assertNotIn("unpause", self.methods())
+                client.ensure_guard()  # the reservation failed, so the engine is asked again
+                self.assertEqual(self.methods().count("getGlobalOption"), 2)
+
+    def test_start_failures(self):
+        gid, sent = "00000000000000aa", {"expected-size": "10"}
+        client = self.engine({}, held=sent, started="00000000000000bb")
+        self.assertFails(client.start_guarded, gid, sent)
+        self.assertEqual(self.methods(), ["getOption", "unpause"])
+        self.assertFails(self.engine({}, held=RpcRefused()).start_guarded, gid, sent, kind=RpcRefused)
+        self.assertFails(self.engine({}, held=sent, started=RpcRefused()).start_guarded, gid, sent, kind=RpcRefused)
+        for bad in ("AA", "00000000000000AA", None, 7):
+            with self.subTest(gid=bad):
+                client = self.engine({}, held=sent)
+                self.assertFails(client.start_guarded, bad, sent)
+                self.assertEqual(self.requests, [])
 
 
 class SnapshotTests(RpcTestCase):

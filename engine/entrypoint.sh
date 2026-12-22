@@ -15,8 +15,11 @@ proof=$proof_dir/aria2
 # The host's egress filter writes "<ten-digit epoch> <network namespace inode> <start ticks>" into $proof once
 # its rules cover this container's namespace. The directory is root-owned and bound read-only; the file is
 # root-owned, regular, mode 0644. The proof counts while it is 0 to 30 s old, names the namespace this process
-# is in and names this launch: the start ticks are field 22 of /proc/1/stat (this script is the container's
-# PID 1, and stays it through exec). The kernel reuses namespace inode numbers, so the inode alone could be an
+# is in and names this launch: the start ticks are field 22 of /proc/1/stat, the container's first process.
+# That is this script when nothing runs before it (it then stays PID 1 through exec), or the init process a
+# deployment puts in front of it (Compose `init: true`, as in examples/compose); either lives as long as the
+# container. The image sets no USER, so this runs as whatever user the deployment chooses; every file read
+# here is readable by any user. The kernel reuses namespace inode numbers, so the inode alone could be an
 # earlier container's lease; require the start tick too. The command name may hold spaces, parentheses
 # and newlines, so everything through the last ")" is dropped first: field 22 is then the 20th word.
 # (../inbox/media_inbox/egress.py is the inbox's twin of this check). Anything else is no proof.
