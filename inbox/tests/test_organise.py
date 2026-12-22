@@ -1,0 +1,265 @@
+import io
+import json
+import secrets
+import unittest
+from unittest.mock import Mock
+
+from media_inbox.aria2 import Driver
+from media_inbox.auth import Auth, Request
+from media_inbox.inputs import Inputs
+from media_inbox.organise import Organiser
+from media_inbox.server import Jobs
+from test_imports import Fixture
+from test_validation import clip
+
+# Invented names from the naming corpus (test_naming cases 12 and 27).
+EPISODE = "Velvet.Orchard.Detectives.S01E02.1080p.WEB.h264-QUILLGRP"
+EDITION = "Paper.Lantern.Harbor.2019.Extended.Edition.1080p.BluRay"
+
+
+class ReviewTests(Fixture, unittest.TestCase):
+    def setUp(self):
+        self.origin = "https://inbox.invalid"
+        self.key = secrets.token_bytes(32)
+        super().setUp()
+        auth = self.api.auth
+        password = secrets.token_urlsafe()
+        auth.setup(Request(self.origin, restricted_setup=True), password)
+        cookie = auth.login(Request(self.origin), password=password).split(";")[0].split("=")[1]
+        self.owner = Request(self.origin, cookie=cookie)
+        self.device = Request(bearer=auth.issue(self.owner, "phone"))
+
+    def restart(self):
+        super().restart()
+        self.worker = Organiser(self.imports)
+        self.api = Jobs(Auth(self.q, self.origin, self.key), Inputs(self.q, self.root / "key"),
+                        None, self.settings, organiser=self.worker)
+
+    def post(self, action, data, status, who=None):
+        body = json.dumps(data).encode()
+        code, result = self.api.handle(who or self.owner, "POST", f"/api/v1/jobs/{self.jid}/{action}",
+                                       io.BytesIO(body), len(body))
+        self.assertEqual(code, status, result)
+        return result
+
+    def test_owner_disposition_binds_one_file_and_expires(self):
+        self.complete("run.exe")
+        self.post("inspect", {}, 403, self.device)
+
+        def token(name):
+            code, body = self.api.handle(self.owner, "POST", f"/api/v1/jobs/{self.jid}/inspect")
+            self.assertEqual(code, 200)
+            return {"confirm": next(i["confirm"] for i in body["items"] if i["name"] == name)}
+
+        cap = token("run.exe")
+        self.post("discard", cap, 403, self.device)
+        self.clock += 61
+        self.post("discard", cap, 409)
+        cap = token("run.exe")
+        folder = self.root / "quarantine" / self.jid
+        (folder / "run.exe").write_bytes(b"replacement")
+        self.post("discard", cap, 409)
+        self.post("discard", token("run.exe"), 200)
+        self.assertEqual([p.name for p in folder.iterdir()], ["media.mkv"])
+        self.post("discard", cap, 409)
+        self.post("discard", token("media.mkv"), 200)
+        self.assertEqual(self.q.get(self.jid)["state"], "cancelled")
+
+    def complete(self, *extras, unknown=False, name="media.mkv", category=None, **video):
+        self.jid = self.q.submit("fixture " + name, submitter="owner")
+        self.q.transition(self.jid, "resolving")
+        if category:
+            with self.q._write() as db:
+                db.execute("UPDATE jobs SET category_hint=? WHERE id=?", (category, self.jid))
+        directory = self.root / "incoming" / self.jid
+        directory.mkdir()
+        path = directory / name
+        clip(path, **video)
+        if unknown:
+            path = path.rename(directory / "media.unknown")
+        for extra in extras:
+            (directory / extra).write_bytes(b"fixture")
+        size = path.stat().st_size
+        gid = self.q.prepare_dispatch(self.jid, size, name=path.name)
+        self.q.reconcile(self.jid, gid, found=True)
+        rpc = Mock()
+        rpc.snapshot.return_value = {gid: dict(status="complete", dir="/downloads/" + self.jid,
+                                               completedLength=size, totalLength=size)}
+        driver = Driver(self.q, rpc, storage=self.imports.storage, incoming=directory.parent,
+                        clock=self.q.clock, gate=lambda *_: True)
+        for _ in range(2):
+            driver.poll()
+            self.clock += 6
+        self.assertEqual(self.q.get(self.jid)["state"], "verifying")
+        self.worker.tick()
+
+    def test_auto_single_movie_survives_restart_without_title(self):
+        self.worker.auto = True
+        self.complete()
+        job = self.q.get(self.jid)
+        self.assertEqual(job["bytes_done"], job["expected_size"])
+        self.restart()
+        self.worker.tick()
+        self.worker.tick()
+        self.assertEqual(self.q.get(self.jid)["state"], "imported")
+        self.assertEqual([p.stem for p in self.temp.rglob("*.mkv")], ["Watch Later " + self.jid[-8:]])
+
+    def test_auto_does_not_release_quarantine(self):
+        self.worker.auto = True
+        self.complete("run.exe")
+        self.worker.tick()
+        self.assertEqual(self.q.get(self.jid)["state"], "quarantine")
+        self.assertFalse(list(self.temp.iterdir()))
+
+    def test_extensionless_video_cannot_be_retyped_by_title(self):
+        self.worker.auto = True
+        self.complete(unknown=True)
+        self.assertEqual(self.q.get(self.jid)["review_reason"], "no-video")
+        self.post("fix", {"title": "North Wind"}, 422)
+        self.post("fix", {"confirm": True}, 422)
+        self.assertIsNone(self.q.get(self.jid)["review_action"])
+        code, body = self.api.handle(self.owner, "POST", f"/api/v1/jobs/{self.jid}/inspect")
+        self.assertEqual(code, 200)
+        item, = body["items"]
+        self.assertEqual(item["name"], "media.unknown")
+        self.post("discard", {"confirm": item["confirm"]}, 200)
+        self.assertEqual(self.q.get(self.jid)["state"], "cancelled")
+
+    def test_owner_correction_survives_restart(self):
+        self.complete("media.en.srt")
+        self.assertEqual(self.q.get(self.jid)["review_reason"], "title")
+        self.assertTrue((self.root / "review" / self.jid / "media.mkv").exists())
+        fix = {"title": "North Wind", "year": 2012}
+        self.post("fix", fix, 403, self.device)
+        for invalid in ({"title": "../library"}, {"title": "Name", "season": True, "episode": 1},
+                        {"title": "Name", "path": "permanent"}, {"confirm": 1}):
+            self.post("fix", invalid, 422)
+        self.worker.tick()
+        self.assertFalse(list(self.temp.iterdir()))
+        self.post("fix", fix, 202)
+        self.restart()
+        self.post("fix", fix, 202)
+        self.worker.tick()
+        self.worker.tick()
+        self.post("fix", fix, 200)
+        with self.q._connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE to_state='imported'").fetchone()[0], 1)
+        self.assertEqual(sorted(p.name for p in (self.temp / "North Wind (2012)").iterdir()),
+                         ["North Wind (2012).en.srt", "North Wind (2012).mkv"])
+
+    def held(self, jid):
+        job = self.q.get(jid)
+        return job["state"], job["review_reason"], job["review_action"]
+
+    def library(self):
+        return sorted(str(p.relative_to(self.temp)) for p in self.temp.rglob("*") if p.is_file())
+
+    def test_episode_with_subtitles_and_ambiguous_name_wait_for_owner(self):
+        # Five minutes at five frames a second: long enough for the series floor, quick to make.
+        self.complete(EPISODE + ".en.srt", EPISODE + ".PT.Forced.srt", name=EPISODE + ".mkv",
+                      category="series", seconds=301, source="testsrc2=size=160x90:rate=5")
+        episode = self.jid
+        self.complete(EDITION + ".en.srt", name=EDITION + ".mkv", source="testsrc2=size=128x90:rate=25")
+        edition = self.jid
+        waiting = {episode: ("review", "confirmation-required", None), edition: ("review", "ambiguous", None)}
+
+        def nothing_moves():
+            for _ in range(3):
+                self.worker.tick()
+            for jid, expected in waiting.items():
+                self.assertEqual(self.held(jid), expected)
+                self.assertTrue(any((self.root / "review" / jid).iterdir()))
+
+        # Neither job reaches the library by itself, before or after a restart.
+        nothing_moves()
+        self.restart()
+        nothing_moves()
+        self.assertEqual(self.library(), [])
+
+        # The episode: only the owner accepts the proposed names, and a film title does not fit it.
+        self.jid = episode
+        self.post("fix", {"confirm": True}, 403, self.device)
+        self.post("fix", {"title": "Velvet Orchard Detectives", "year": 2019}, 422)
+        self.assertEqual(self.held(episode), waiting[episode])
+        self.post("fix", {"confirm": True}, 202)
+        self.restart()
+        self.assertEqual(self.library(), [])
+        self.worker.tick()
+        self.worker.tick()
+        self.post("fix", {"confirm": True}, 200)
+        show = "Velvet Orchard Detectives/Season 01/Velvet Orchard Detectives S01E02"
+        placed = [show + ".en.srt", show + ".mkv", show + ".pt.forced.srt"]
+        self.assertEqual(self.library(), placed)
+        self.assertFalse(list((self.root / "review" / episode).iterdir()))
+        del waiting[episode]
+        nothing_moves()
+
+        # The edition: accepting is not enough for an ambiguous name; the owner has to name it.
+        self.jid = edition
+        self.post("fix", {"confirm": True}, 202)
+        self.restart()
+        nothing_moves()
+        self.assertEqual(self.library(), placed)
+        fix = {"title": "Paper Lantern Harbor", "year": 2019}
+        self.post("fix", fix, 403, self.device)
+        self.post("fix", fix, 202)
+        self.restart()
+        self.post("fix", fix, 202)
+        self.worker.tick()
+        self.worker.tick()
+        self.post("fix", fix, 200)
+        film = "Paper Lantern Harbor (2019)/Paper Lantern Harbor (2019)"
+        self.assertEqual(self.library(), [film + ".en.srt", film + ".mkv"] + placed)
+        self.assertEqual([self.q.get(jid)["state"] for jid in (episode, edition)], ["imported"] * 2)
+        with self.q._connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE to_state='imported'").fetchone()[0], 2)
+
+    def test_quarantine_cannot_be_bypassed(self):
+        self.complete("run.exe")
+        self.post("release", {}, 403, self.device)
+        self.post("release", {}, 202)
+        self.worker.tick()
+        self.assertEqual(self.q.get(self.jid)["state"], "quarantine")
+        self.post("fix", {"title": "Name"}, 409)
+        (self.root / "quarantine" / self.jid / "run.exe").unlink()
+        self.post("release", {}, 202)
+        self.worker.tick()
+        self.assertEqual(self.q.get(self.jid)["state"], "review")
+        self.assertFalse(list(self.temp.iterdir()))
+
+    def test_changed_review_needs_new_confirmation(self):
+        self.complete()
+        clip(self.root / "review" / self.jid / "media.mkv", source="testsrc2=size=128x90:rate=25")
+        self.post("fix", {"title": "North Wind"}, 202)
+        self.worker.tick()
+        self.assertEqual(self.q.get(self.jid)["state"], "review")
+        self.assertFalse(list(self.temp.iterdir()))
+
+    def test_move_before_commit_and_maintenance(self):
+        from unittest.mock import patch
+        from media_inbox import organise
+        move = organise._move
+
+        def power_loss(*args):
+            move(*args)
+            raise SystemExit
+
+        with patch.object(organise, "_move", power_loss), self.assertRaises(SystemExit):
+            self.complete()
+        self.restart()
+        self.worker.tick()
+        self.assertEqual(self.q.get(self.jid)["state"], "review")
+        with self.q._write() as db:
+            db.execute("UPDATE jobs SET category_hint='series' WHERE id=?", (self.jid,))
+        self.post("fix", {"title": "North Wind", "year": 2012}, 422)
+        # A four-second fixture can pass generic video validation, not the series duration floor.
+        with self.q._write() as db:
+            db.execute("UPDATE jobs SET category_hint='video' WHERE id=?", (self.jid,))
+        self.q.maintenance("pause")
+        self.post("fix", {"title": "North Wind", "season": 1, "episode": 2}, 202)
+        self.worker.tick()
+        self.assertEqual(self.q.get(self.jid)["state"], "review")
+        self.q.maintenance("resume")
+        self.worker.tick()
+        self.worker.tick()
+        self.assertTrue((self.temp / "North Wind/Season 01/North Wind S01E02.mkv").exists())

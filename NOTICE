@@ -1,0 +1,41 @@
+media-importer
+
+The project's own code is licensed as stated in LICENSE. The two container images built from this
+repository also contain the third-party software listed below, each under its own licence. This list
+names what the images contain; it does not replace the licence texts, which ship with each component.
+
+Inbox image (inbox/Dockerfile)
+------------------------------
+
+Base image: the official Python 3.14 Alpine image (python:3.14-alpine), pinned by digest in
+inbox/Dockerfile. Its contents, including CPython and the Alpine Linux packages it carries, are under
+their own licences.
+
+Alpine Linux package installed by the Dockerfile: ffmpeg (with the libraries it depends on). The
+version is the one the Alpine repositories serve at build time. Its licence, and those of its
+dependencies, are the licences of the distribution's packages.
+
+Python packages installed from inbox/requirements.txt. The licence is quoted as each package's
+metadata gives it (License-Expression, or License where no expression is set):
+
+  babelfish        0.6.1     BSD-3-Clause
+  cffi             2.1.1     MIT-0
+  cryptography     51.0.1    Apache-2.0 OR BSD-3-Clause
+  guessit          4.5.5     LGPL-3.0-or-later
+  pycparser        3.12      BSD-3-Clause
+  python-dateutil  4.0.0     BSD-3-Clause
+  rebulk           6.0.4     MIT
+  tzdata           2026.6    Apache-2.0
+
+The packages in inbox/requirements-test.txt are installed only in the image's test stage and are not
+part of the runtime image.
+
+Engine image (engine/Dockerfile)
+--------------------------------
+
+aria2, built from the upstream release tarball with the patch engine/expected-size-etag-guard.patch applied. Its
+licence and the terms for the modified build are in engine/COPYING.
+
+Base image: Alpine Linux (alpine), chosen by a build argument in engine/Dockerfile. Alpine Linux packages installed in the
+final image: libstdc++, openssl, zlib, c-ares and ca-certificates. Their licences are the licences of the
+distribution's packages.

@@ -1,0 +1,82 @@
+Adds two aria2 options, expected-size and expected-etag, against aria2 1.37.0.
+
+When expected-size is not 0, every HTTP response below status 400 must be exactly the reserved object: status
+200 or 206, no Link header, exactly one Content-Length, a Content-Range only on 206, an entity length equal to
+expected-size, no Transfer-Encoding or Content-Encoding, and, when expected-etag is not empty, exactly one ETag
+equal to it. Any other response aborts the download with "Response outside reservation". Redirects are refused
+too, and cookies are not stored for such downloads. With expected-size 0 (the default) aria2 behaves as upstream.
+
+--- a/src/prefs.h
++++ b/src/prefs.h
+@@ -143,2 +143,4 @@
+ extern PrefPtr PREF_LOWEST_SPEED_LIMIT;
++extern PrefPtr PREF_EXPECTED_SIZE;
++extern PrefPtr PREF_EXPECTED_ETAG;
+ // value: 1*digit
+--- a/src/prefs.cc
++++ b/src/prefs.cc
+@@ -186,2 +186,4 @@
+ PrefPtr PREF_LOWEST_SPEED_LIMIT = makePref("lowest-speed-limit");
++PrefPtr PREF_EXPECTED_SIZE = makePref("expected-size");
++PrefPtr PREF_EXPECTED_ETAG = makePref("expected-etag");
+ // value: 1*digit
+--- a/src/OptionHandlerFactory.cc
++++ b/src/OptionHandlerFactory.cc
+@@ -853,4 +853,18 @@
+   }
++  {
++    OptionHandler* op(new DefaultOptionHandler(
++        PREF_EXPECTED_ETAG, "Required HTTP entity tag", NO_DEFAULT_VALUE));
++    op->addTag(TAG_HTTP);
++    op->setInitialOption(true);
++    handlers.push_back(op);
++  }
++  {
++    OptionHandler* op(new NumberOptionHandler(
++        PREF_EXPECTED_SIZE, "Exact HTTP object length in bytes", "0", 0));
++    op->addTag(TAG_HTTP);
++    op->setInitialOption(true);
++    handlers.push_back(op);
++  }
+   {
+     OptionHandler* op(new UnitNumberOptionHandler(
+         PREF_LOWEST_SPEED_LIMIT, TEXT_LOWEST_SPEED_LIMIT, "0", 0));
+--- a/src/HttpHeader.h
++++ b/src/HttpHeader.h
+@@ -82,2 +82,3 @@
+     DIGEST,
++    ETAG,
+     INFOHASH, // Used for BitTorrent LPD
+--- a/src/HttpHeader.cc
++++ b/src/HttpHeader.cc
+@@ -234,2 +234,3 @@
+     "digest",
++    "etag",
+     "infohash",
+--- a/src/HttpResponseCommand.cc
++++ b/src/HttpResponseCommand.cc
+@@ -156,3 +156,23 @@
+   // check HTTP status code
+   httpResponse->validateResponse();
+-  httpResponse->retrieveCookie();
++  const auto expected = getOption()->getAsLLInt(PREF_EXPECTED_SIZE);
++  if (!expected) {
++    httpResponse->retrieveCookie();
++  }
++  else {
++    const auto code = httpResponse->getStatusCode();
++    const auto& h = httpResponse->getHttpHeader();
++    const auto& tag = getOption()->get(PREF_EXPECTED_ETAG);
++    // No implicit redirects, alternate mirrors, or unbounded representations.
++    if (code < 400 &&
++        ((code != 200 && code != 206) || h->defined(HttpHeader::LINK) ||
++         h->findAll(HttpHeader::CONTENT_LENGTH).size() != 1 ||
++         h->findAll(HttpHeader::CONTENT_RANGE).size() != (code == 206 ? 1u : 0u) ||
++         httpResponse->getEntityLength() != expected ||
++         httpResponse->isTransferEncodingSpecified() ||
++         httpResponse->isContentEncodingSpecified() ||
++         (!tag.empty() && (h->findAll(HttpHeader::ETAG).size() != 1 ||
++                           h->find(HttpHeader::ETAG) != tag)))) {
++      throw DL_ABORT_EX("Response outside reservation");
++    }
++  }

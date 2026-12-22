@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Media inbox">
+  <rect width="512" height="512" fill="#10171d"/>
+  <g fill="none" stroke="#edf4f6" stroke-width="32" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M256 128v168"/>
+    <path d="M192 240l64 64 64-64"/>
+    <path d="M128 304v56a24 24 0 0 0 24 24h208a24 24 0 0 0 24-24v-56"/>
+  </g>
+</svg>

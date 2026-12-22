@@ -1,0 +1,160 @@
+import json
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from media_inbox.db import Conflict, Duplicate, Queue
+
+
+class QueueTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "inbox.sqlite"
+        self.now = 1000
+        self.queue = self.reopen()
+
+    def reopen(self):
+        return Queue(self.path, clock=lambda: self.now, jitter=lambda: 0)
+
+    def submit(self, name="example"):
+        return self.queue.submit(name, submitter="test")
+
+    def states(self, job):
+        db = sqlite3.connect(self.path)
+        try:
+            return db.execute(
+                "SELECT from_state,to_state FROM events WHERE job_id=? ORDER BY seq", (job,)
+            ).fetchall()
+        finally:
+            db.close()
+
+    def test_interrupted_commit(self):
+        job = self.submit()
+        second = self.submit("second")
+        # Kill only this synthetic writer, immediately before or after SQLite commits.
+        code = """
+import os, sys
+from media_inbox.db import Queue
+queue = Queue(sys.argv[1])
+if sys.argv[3] == 'before':
+    original = queue._move
+    def interrupt(*args, **kwargs):
+        original(*args, **kwargs)
+        os._exit(23)
+    queue._move = interrupt
+queue.transition(sys.argv[2], 'resolving')
+os._exit(24)
+"""
+        expected = [(None, "queued")]
+        for phase, status in [("before", 23), ("after", 24)]:
+            result = subprocess.run([sys.executable, "-B", "-c", code, self.path, job, phase], timeout=10)
+            self.assertEqual(result.returncode, status)
+            if phase == "after":
+                expected.append(("queued", "resolving"))
+            recovered = self.reopen().pending()
+            self.assertEqual([row["id"] for row in recovered], [job, second])
+            self.assertEqual(recovered[0]["state"], expected[-1][1])
+            self.assertEqual(self.states(job), expected)
+        with self.assertRaises(Conflict):
+            self.queue.transition(job, "imported")
+        self.assertEqual(self.states(job), expected)
+
+    def test_concurrent_submission_and_lost_rpc_reply(self):
+        start = threading.Barrier(2)
+
+        def submit(_):
+            start.wait(timeout=5)
+            try:
+                return "new", self.submit()
+            except Duplicate as duplicate:
+                return "duplicate", duplicate.job_id
+
+        with ThreadPoolExecutor(2) as pool:
+            results = dict(pool.map(submit, range(2)))
+        job = results["new"]
+        self.assertEqual(results["duplicate"], job)
+        self.queue.transition(job, "resolving")
+        key = self.queue.prepare_dispatch(job, 4096)
+        restarted = self.reopen()
+        row, = restarted.pending()
+        self.assertEqual((row["dispatch_key"], row["dispatch_status"], row["reserved_bytes"]),
+                         (key, "unknown", 4096))
+        with self.assertRaises(Conflict):
+            restarted.prepare_dispatch(job, 4096)
+        with self.assertRaises(Conflict):
+            restarted.reconcile(job, "stale", found=True)
+        with self.assertRaises(Conflict):
+            restarted.reconcile(job, key, found=None)
+        restarted.reconcile(job, key, found=True)
+        self.assertEqual(restarted.get(job)["aria2_gid"], key)
+        with self.assertRaises(Conflict):
+            restarted.reconcile(job, key, found=True)
+        self.assertEqual(self.states(job).count(("resolving", "downloading")), 1)
+
+    def test_selection_missing_dispatch_and_controls(self):
+        q = self.queue
+        job = q.submit("example", submitter="test", provider="torbox", public_ref={"item": 17})
+        q.transition(job, "resolving")
+        q.transition(job, "pending-selection")
+        recovered = self.reopen().get(job)
+        self.assertEqual(recovered["state"], "pending-selection")
+        self.assertEqual(json.loads(recovered["resource_ref"]), {"item": 17})
+        self.assertFalse(q.pending())
+        q.transition(job, "resolving")
+        key = q.prepare_dispatch(job, 123)
+        q.reconcile(job, key, found=False)
+        self.assertEqual(q.get(job)["reserved_bytes"], 0)
+        q.reconcile(job, q.prepare_dispatch(job, 123), found=True)
+        for action, target in [("pause", "paused"), ("resume", "downloading"), ("cancel", "cancelled")]:
+            q.request_control(job, action)
+            q = self.reopen()
+            self.assertEqual(q.pending()[0]["control"], action)
+            with self.assertRaises(Conflict):
+                q.transition(job, "verifying")
+            q.finish_control(job, action)
+            self.assertEqual(q.get(job)["state"], target)
+        self.assertFalse(q.pending())
+        self.assertEqual(q.get(job)["reserved_bytes"], 0)
+        self.assertNotEqual(job, self.submit())
+
+    def test_retry_backoff_cap_and_manual_retry(self):
+        job = self.submit()
+        q = self.queue
+        for delay in [60, 120, 240, 480, 960, 1920, 3600]:
+            q.transition(job, "resolving")
+            q.fail_attempt(job)
+            self.assertFalse(q.pending())
+            with self.assertRaises(Conflict):
+                q.transition(job, "resolving")
+            self.now += delay
+            self.assertEqual(q.pending()[0]["next_attempt_at"], self.now)
+        q.transition(job, "resolving")
+        q.fail_attempt(job)
+        self.assertEqual(q.get(job)["state"], "failed")
+        q.request_control(job, "retry")
+        q.finish_control(job, "retry")
+        self.assertEqual(q.get(job)["attempts"], 0)
+        q.transition(job, "resolving")
+        q.fail_attempt(job, retry_after=5000)
+        self.assertEqual(q.get(job)["next_attempt_at"], self.now + 5000)
+
+    def test_only_one_import_survives_restart(self):
+        first, second = self.submit(), self.submit("second")
+        q = self.queue
+        for job in (first, second):
+            q.transition(job, "resolving")
+            q.reconcile(job, q.prepare_dispatch(job, 42), found=True)
+            q.transition(job, "verifying")
+        q.transition(first, "organising")
+        q = self.reopen()
+        with self.assertRaises(Conflict):
+            q.transition(second, "organising")
+        q.transition(first, "imported")
+        q.transition(second, "organising")
+        self.assertEqual(q.pending()[0]["id"], second)

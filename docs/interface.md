@@ -1,0 +1,436 @@
+# HTTP interface
+
+Every route the inbox answers, read from `inbox/media_inbox/listener.py`, `server.py` and `auth.py`. The
+examples use `https://media.example.test` as the inbox's public origin (`PUBLIC_ORIGIN`), reached through
+the TLS gateway.
+
+## Who can reach the listener
+
+The inbox listens on port 8080 and decides by the peer's address alone, before reading anything:
+
+- **The gateway** (`INBOX_GATEWAY`, one IPv4 address) is the only trusted peer and reaches every route.
+- **`127.0.0.1`**, the container's own health check, may send `GET /livez` and `GET /healthz`. Any other
+  request from it gets `403 {"error":"forbidden"}`.
+- **Any other address** is closed at once, with no reply.
+
+When eight requests from the gateway (or two from `127.0.0.1`) are already running, the next one gets
+`503 {"error":"busy"}` with `Retry-After: 1`, without being read.
+
+## Rules for every request
+
+- One request per connection; every reply has `Connection: close`.
+- Refused with `400 {"error":"bad-request"}`: a repeated header name, `Transfer-Encoding`,
+  `Content-Encoding`, a `Content-Length` that is not plain decimal, a body that is not
+  `application/json` (except `POST /share`), an `Authorization` header that is not `Bearer <token>`, more
+  than one `__Host-inbox` cookie. JSON bodies must be one object with no repeated key and at most 64 KiB
+  (`413` above that).
+- A method the server does not implement (for example `HEAD`) gets `501 {"error":"bad-request"}`.
+- `Forwarded` and `X-Forwarded-*` headers are accepted only from the gateway.
+- Every reply carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer` and a `Content-Security-Policy` that allows only the inbox's own files.
+
+## Who may call what
+
+There is one **owner** and any number of **devices**.
+
+- The owner signs in with the password and gets a session cookie, `__Host-inbox`.
+- A device uses its token, either as `Authorization: Bearer <token>` on every request or by signing in with
+  it to get a session cookie. A token is 43 URL-safe characters.
+- With a session cookie, every request that changes something must carry `Origin: https://media.example.test`
+  (exactly `PUBLIC_ORIGIN`). Requests with a bearer token need no `Origin`.
+- Devices may: submit, list, see details, pause, resume, retry, cancel, read the status. The owner may do
+  all of that, and also fix and release reviewed jobs, change limits, hold imports, manage devices, use the
+  removal routes and the provider routes.
+- Sessions last 30 days from sign-in. A `401` reply to a request that sent a cookie also clears the cookie.
+
+In the examples, `$TOKEN` holds a device token and `cookies.txt` holds an owner session made with
+`POST /api/v1/login`. Keep tokens out of shell history; the client in `cli/` does this for you.
+
+## Errors
+
+Routes under `/api/v1/` other than the account routes answer errors as JSON:
+
+| Status | Body | Meaning |
+|---|---|---|
+| 400 | `{"error":"bad-request"}` | malformed request or body |
+| 401 | `{"error":"unauthorized"}` | no valid token or session |
+| 403 | `{"error":"forbidden"}` | wrong origin, or not allowed for this caller |
+| 404 | `{"error":"not-found"}` | no such route or job |
+| 409 | `{"error":"invalid-state"}` | not allowed in the job's current state |
+| 409 | `{"duplicate_of":"<job id>"}` | the same source is already queued |
+| 413 | `{"error":"body-too-large"}` | body over 64 KiB |
+| 422 | `{"error":"unsupported","reason":"invalid-input"}` | the input or a value is not accepted |
+| 422 | `{"error":"<code>"}` | the provider refused, for example `object-missing` |
+| 429 | `{"error":"rate-limit"}` or `{"error":"queue-full"}` | admission limits |
+| 429 | `{"error":"provider-backoff","retry_after":<seconds>}` | the provider asked to wait |
+| 503 | `{"error":"unavailable"}` | a dependency is not ready (egress proof, engine, disk, database) |
+
+The account routes (`/api/v1/session`, `/login`, `/setup`, `/logout`, `/devices…`) answer any refusal as
+`{"error":"account-request-denied"}` with the status that applies (400, 401, 403, 404, 409 or 429).
+
+## Health
+
+### `GET /livez`
+
+No authentication. Always `200 {"live":true}` while the process serves requests. It does not mean that
+downloads work.
+
+```sh
+curl -s https://media.example.test/livez
+```
+
+### `GET /healthz` and `GET /api/v1/healthz`
+
+No authentication. `200` when every check passes, `503` otherwise. `/api/v1/healthz` is not served to
+`127.0.0.1`.
+
+```json
+{"ready": false, "reasons": ["egress"],
+ "checks": {"database": true, "aria2": true, "egress": false, "library": true, "storage": true, "backup": true}}
+```
+
+```sh
+curl -s https://media.example.test/api/v1/healthz
+```
+
+## Page and share target
+
+### `GET /`, `/inbox.js`, `/stream.js`, `/inbox.css`, `/manifest.webmanifest`, `/icon.svg`
+
+No authentication, no body. The web page and its files, from a fixed list.
+
+```sh
+curl -s -o index.html https://media.example.test/
+```
+
+### `POST /share`
+
+No authentication. The Android share target. Body `application/x-www-form-urlencoded` with the fields
+`url`, `text` and `title` (at most 8192 bytes). If the body holds exactly one ordinary HTTPS link, the reply
+is the page with that link filled in for the person to confirm; it creates no job and opens no connection.
+Anything else is `400`. See [share-targets.md](share-targets.md).
+
+```sh
+curl -s https://media.example.test/share --data-urlencode 'url=https://files.example.org/a.mkv'
+```
+
+## Account
+
+### `POST /api/v1/setup`
+
+Creates the owner. Accepted only while the inbox runs with `INBOX_SETUP=true`, only from the gateway, and
+only once (`409` after). Body `{"password":"…"}`, 12 to 1024 characters. Needs the `Origin` header. Reply
+`201 {"created":true}`. Counts towards the sign-in limit below.
+
+```sh
+read -rs PASSWORD; jq -n --arg password "$PASSWORD" '{password: $password}' |
+  curl -s https://media.example.test/api/v1/setup -H 'Content-Type: application/json' \
+    -H 'Origin: https://media.example.test' --data-binary @-
+```
+
+### `POST /api/v1/login`
+
+Body `{"password":"…"}` (owner) or `{"token":"…"}` (device). Needs the `Origin` header and no other
+credentials. Reply `200 {"signed_in":true}` with `Set-Cookie: __Host-inbox=…; Secure; HttpOnly;
+SameSite=Strict`. At most ten attempts in five minutes for all callers together, successful ones
+included; then `429`.
+
+```sh
+read -rs PASSWORD; jq -n --arg password "$PASSWORD" '{password: $password}' |
+  curl -s -c cookies.txt https://media.example.test/api/v1/login -H 'Content-Type: application/json' \
+    -H 'Origin: https://media.example.test' --data-binary @-
+```
+
+### `POST /api/v1/logout`
+
+Session cookie only, no body, needs the `Origin` header. Reply `204` and a cookie that expires at once.
+
+```sh
+curl -s -b cookies.txt -X POST https://media.example.test/api/v1/logout -H 'Origin: https://media.example.test'
+```
+
+### `GET /api/v1/session`
+
+Any signed-in caller. Reply `200 {"name":"<device name or owner>"}`. When the provider is enabled the reply
+also has `"match":true`, and for the owner `"catalogue":true`.
+
+```sh
+curl -s https://media.example.test/api/v1/session -H "Authorization: Bearer $TOKEN"
+```
+
+### `GET /api/v1/devices`
+
+Owner. Reply `200 {"devices":[{"name","created_at","last_used_at","revoked_at"}]}`; times are Unix seconds.
+
+```sh
+curl -s -b cookies.txt https://media.example.test/api/v1/devices
+```
+
+### `POST /api/v1/devices`
+
+Owner. Body `{"name":"phone"}`: lowercase letters, digits, `_` and `-`, up to 63 characters, not `owner`.
+Reply `201 {"token":"…"}`; the token is shown only here. `409` if the name exists.
+
+```sh
+curl -s -b cookies.txt https://media.example.test/api/v1/devices -H 'Content-Type: application/json' \
+  -H 'Origin: https://media.example.test' -d '{"name":"phone"}'
+```
+
+### `POST /api/v1/devices/<name>/rotate`
+
+Owner, no body. Replaces the device's token and ends its sessions. Reply `200 {"token":"…"}`.
+
+```sh
+curl -s -b cookies.txt -X POST https://media.example.test/api/v1/devices/phone/rotate \
+  -H 'Origin: https://media.example.test'
+```
+
+### `DELETE /api/v1/devices/<name>`
+
+Owner, no body. Revokes the token and ends its sessions. Reply `204`.
+
+```sh
+curl -s -b cookies.txt -X DELETE https://media.example.test/api/v1/devices/phone \
+  -H 'Origin: https://media.example.test'
+```
+
+## Jobs
+
+A job is shown with these fields: `id`, `state`, `created_at`, `updated_at`, `category_hint`, `provider`,
+`expected_size`, `bytes_done`, `attempts`, `last_error_code`, `next_attempt_at`, `review_reason`. The
+states are listed in [architecture.md](architecture.md#the-queue).
+
+### `POST /api/v1/jobs`
+
+Any signed-in caller. Queues one source. The body is one of:
+
+- `{"url":"https://…"}`: a direct link. It is parsed and its host's addresses vetted now, which needs a
+  valid egress proof (`503` without one).
+- `{"source":{"type":"torbox","item":<n>,"file":<n>}}`: a provider item, with or without `file`. A `url`
+  of the form `torbox:<item>/<file>` or the provider's dashboard link to an item is read the same way.
+  Accepted only when the provider is enabled (`422` otherwise). The source may also carry
+  `"kind":"webdl"`; such a job is accepted and then always fails, because the provider transport permits
+  torrent items only.
+
+Optional fields: `category` (`movie`, `series`, `anime`, `documentary`, `video` or `auto`, the default) and
+`title` (up to 200 printable characters, no `://`). The field `auth_profile` is accepted by the parser but
+any non-empty value is refused with `422`: the service loads no credential profiles.
+
+Reply `201 {"id":"<job id>","state":"queued"}`. Also `409 {"duplicate_of":…}`, `429` for the hourly
+limit per caller (`SUBMISSIONS_PER_HOUR`) or a full queue (`MAX_QUEUE`), `422` for anything not accepted.
+
+```sh
+curl -s https://media.example.test/api/v1/jobs -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"url":"https://files.example.org/a.mkv","category":"movie"}'
+```
+
+### `GET /api/v1/jobs`
+
+Any signed-in caller. Newest first. Query `state=<state>` and `limit=<1..100>` (default 50); any other
+parameter is `422`. Reply `200 {"jobs":[…]}`.
+
+```sh
+curl -s 'https://media.example.test/api/v1/jobs?state=review&limit=20' -H "Authorization: Bearer $TOKEN"
+```
+
+### `GET /api/v1/jobs/<id>`
+
+Any signed-in caller. Reply `200` with the job's fields and `"events":[{"at","from_state","to_state"}]`,
+the last 100 moves, oldest first.
+
+```sh
+curl -s https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0 -H "Authorization: Bearer $TOKEN"
+```
+
+### `POST /api/v1/jobs/<id>/pause`, `/resume`, `/retry`, `/cancel`
+
+Any signed-in caller, no body. `cancel?keep=1` cancels the transfer but keeps the partial file and moves
+the job to `review`. The request is stored first and carried out by the engine poll. Reply
+`202 {"id":"…","control":"<action>"}`; `409` when the action does not apply to the job's state or another
+control is pending. The reply can be `503` even though the request was stored, when the immediate engine
+check fails; the action still happens on a later poll.
+
+```sh
+curl -s -X POST https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/pause \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### `GET /api/v1/status`
+
+Any signed-in caller. Reply `200 {"counts":{"<state>":<n>},"imports":{…},"limits":{…},"max_queue":<n>,
+"submissions_per_hour":<n>}`. `imports` is the import hold described under `/api/v1/imports/pause`.
+
+```sh
+curl -s https://media.example.test/api/v1/status -H "Authorization: Bearer $TOKEN"
+```
+
+## Review
+
+All four routes are for the owner. `<id>` is a job in `review` or `quarantine`.
+
+### `POST /api/v1/jobs/<id>/inspect`
+
+No body. Lists the held files: `200 {"items":[{"name","role","size","confirm"}]}`. `confirm` is present
+for each file that may be removed, and is valid for 60 seconds.
+
+```sh
+curl -s -b cookies.txt -X POST https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/inspect \
+  -H 'Origin: https://media.example.test'
+```
+
+### `POST /api/v1/jobs/<id>/discard`
+
+Body `{"confirm":"<value from inspect>"}`. Removes that one file. Reply `200 {"state":"…"}`: `cancelled`
+when it was the job's last file, otherwise the job stays where it was.
+
+```sh
+curl -s -b cookies.txt https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/discard \
+  -H 'Content-Type: application/json' -H 'Origin: https://media.example.test' -d '{"confirm":"<value>"}'
+```
+
+### `POST /api/v1/jobs/<id>/fix`
+
+Confirms the proposed names with `{"confirm":true}`, or names the item: `{"title":"…"}`,
+`{"title":"…","year":2001}` or `{"title":"…","season":1,"episode":2}`. A title is 1 to 120 characters of
+letters, digits, spaces and `_'(),&+.-`, without `..`. A job in the `series` category needs season and
+episode; a `movie` must not have them. Reply `202 {"id":"…","state":"review"}`; the organiser carries it
+out on its next pass. A job already `organising` or `waiting-library` answers `202` with that state, an
+`imported` one `200`.
+
+```sh
+curl -s -b cookies.txt https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/fix \
+  -H 'Content-Type: application/json' -H 'Origin: https://media.example.test' \
+  -d '{"title":"Example Film","year":2001}'
+```
+
+### `POST /api/v1/jobs/<id>/release`
+
+No body, or `{}`. For a job in `quarantine`: the organiser scans it again on its next pass and moves it
+to `review` only if nothing in it still calls for quarantine. Reply `202 {"id":"…","state":"quarantine"}`.
+
+```sh
+curl -s -b cookies.txt -X POST https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/release \
+  -H 'Origin: https://media.example.test'
+```
+
+## Owner settings
+
+### `PUT /api/v1/settings/limits`
+
+Owner. Body `{"max_concurrent":<1..10>,"max_download_mbps":<0..10000>}`, both whole numbers (0 means no
+bandwidth limit). The values are saved, then sent to the engine. Reply `200` with the values in force;
+`503` if the engine did not take them (they stay saved and are sent again).
+
+```sh
+curl -s -b cookies.txt -X PUT https://media.example.test/api/v1/settings/limits \
+  -H 'Content-Type: application/json' -H 'Origin: https://media.example.test' \
+  -d '{"max_concurrent":2,"max_download_mbps":100}'
+```
+
+### `POST /api/v1/imports/pause`
+
+Owner. Holds new imports into the library. Optional body `{"migration":true}` also closes submissions
+except one canary job. Reply `200` (or `202` while an import is still running) with
+`{"paused":true,"migration":…,"canary":…,"active":…}`.
+
+```sh
+curl -s -b cookies.txt -X POST https://media.example.test/api/v1/imports/pause -H 'Origin: https://media.example.test'
+```
+
+### `POST /api/v1/imports/resume`
+
+Owner, no body. Ends the hold. Reply `200` with the same object.
+
+```sh
+curl -s -b cookies.txt -X POST https://media.example.test/api/v1/imports/resume -H 'Origin: https://media.example.test'
+```
+
+### `POST /api/v1/imports/canary`
+
+Owner. Only while a migration hold is on: submits one job with the same body as `POST /api/v1/jobs`; that
+job alone may be imported. Reply `201`; `409` when no migration hold is on or a canary already exists.
+
+```sh
+curl -s -b cookies.txt https://media.example.test/api/v1/imports/canary -H 'Content-Type: application/json' \
+  -H 'Origin: https://media.example.test' -d '{"url":"https://files.example.org/a.mkv"}'
+```
+
+## Removing placed files
+
+### `POST /api/v1/cleanup/items`
+
+Owner, no body. Lists placed files that the inbox may remove:
+`200 {"items":[{"job_id","source","relative","active","played"}]}`. `active` and `played` are `null`: the
+playback check is not connected.
+
+```sh
+curl -s -b cookies.txt -X POST https://media.example.test/api/v1/cleanup/items -H 'Origin: https://media.example.test'
+```
+
+### `POST /api/v1/cleanup/select` and `POST /api/v1/cleanup/confirm`
+
+**Currently always refused** with `409 {"error":"invalid-state"}`: a file is removed only when playback is
+known to be inactive, and the playback check is not connected. The bodies are `{"job_id","source"}` and
+`{"confirm"}`.
+
+```sh
+curl -s -b cookies.txt https://media.example.test/api/v1/cleanup/select -H 'Content-Type: application/json' \
+  -H 'Origin: https://media.example.test' -d '{"job_id":"01JABCDEFGHJKMNPQRSTVWXYZ0","source":"media.mkv"}'
+```
+
+## Provider
+
+These routes exist only when the provider is enabled (`TORBOX_AUTH=query`); otherwise they answer `404`
+(or `400` with a body). They need a valid egress proof (`503` without one). When the provider answers 429
+or a server error the reply is `429 {"error":"provider-backoff","retry_after":<seconds>}`; after a 429 the
+inbox waits at least a minute, and these routes answer `503` meanwhile.
+
+### `POST /api/v1/torbox/matches`
+
+Any signed-in caller, no body. The video files of up to 50 items of the provider account (one list
+request with `limit=50`), as `200 {"files":[{"item","file","size","digest"}],"limited":<bool>}`. `limited`
+is true when the list was full. `digest` is the SHA-256 of the file's name; names themselves are not
+returned. The clients compare these digests with what they decoded locally.
+
+```sh
+curl -s -X POST https://media.example.test/api/v1/torbox/matches -H "Authorization: Bearer $TOKEN"
+```
+
+### `POST /api/v1/torbox/catalogue`
+
+Owner, no body. The same reply as `matches`.
+
+```sh
+curl -s -b cookies.txt -X POST https://media.example.test/api/v1/torbox/catalogue -H 'Origin: https://media.example.test'
+```
+
+### `POST /api/v1/torbox/files`
+
+Owner. Body `{"job_id":"…"}` for a job in `pending-selection`. Reply
+`200 {"type":"torbox","kind":"torrent","item":<n>,"files":[{"file","name","size"}]}`.
+
+```sh
+curl -s -b cookies.txt https://media.example.test/api/v1/torbox/files -H 'Content-Type: application/json' \
+  -H 'Origin: https://media.example.test' -d '{"job_id":"01JABCDEFGHJKMNPQRSTVWXYZ0"}'
+```
+
+### `POST /api/v1/torbox/select`
+
+Owner. Body `{"job_id":"…","source":{"type":"torbox","kind":"torrent","item":<n>,"file":<n>}}`, one of the
+files listed by `files`. Reply `202 {"id":"…"}`.
+
+```sh
+curl -s -b cookies.txt https://media.example.test/api/v1/torbox/select -H 'Content-Type: application/json' \
+  -H 'Origin: https://media.example.test' \
+  -d '{"job_id":"01JABCDEFGHJKMNPQRSTVWXYZ0","source":{"type":"torbox","kind":"torrent","item":17,"file":3}}'
+```
+
+### `POST /api/v1/torbox/lookup` and `POST /api/v1/torbox/create`
+
+**Currently always unavailable** (`503 {"error":"unavailable"}`): creating or looking up items at the
+provider is not part of the packaged service. The bodies are `{"value"}` and `{"value","confirm"}`.
+
+```sh
+curl -s -b cookies.txt https://media.example.test/api/v1/torbox/lookup -H 'Content-Type: application/json' \
+  -H 'Origin: https://media.example.test' -d '{"value":"<hash>"}'
+```

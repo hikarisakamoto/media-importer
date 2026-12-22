@@ -1,0 +1,77 @@
+# Configuration of the inbox container
+
+The inbox reads its settings from environment variables (with Compose, an `env_file`), its secrets
+from files under `/run/secrets`, and its data from fixed paths inside the container.
+[`examples/compose/inbox.env.example`](../examples/compose/inbox.env.example) lists every setting
+with its default; the inbox's tests validate that file.
+
+To check a configuration without starting the service, run the image (its entrypoint is
+`python -m media_inbox`) with the argument `--check-config` and the same environment and mounts.
+It prints `media-inbox: settings and mounts OK`, or the name of the first setting or secret file
+that is missing or invalid, never its value, and then exits with status 1. `INBOX_GATEWAY` and
+`INBOX_SETUP` are read only by `--serve`, so `--check-config` does not check them.
+
+## Settings
+
+| Name | Meaning | Default | Required when |
+|---|---|---|---|
+| `LIBRARY_ID` | UUID of the library. Imports wait until `/data/library/.media-library` holds exactly one `library_id=<uuid>` line with this value. | none | always |
+| `PUBLIC_ORIGIN` | The origin browsers use for the inbox: `https://` and a host, optionally a port, nothing else. | none | always |
+| `INBOX_GATEWAY` | IPv4 address of the reverse proxy, the only trusted peer of the HTTP listener. Not `0.0.0.0`, not multicast, no prefix length. | none | always (`--serve`) |
+| `INBOX_SETUP` | `true` lets the gateway create the first account; `false` lets nobody. | `false` | never |
+| `MEDIA_MIN_FREE_GIB` | Free space, in GiB, that must remain on the staging disk after every reservation and on the library disk after every placement. Used as given. | `200` | never |
+| `MEDIA_DOWNLOADS_MAX_GIB` | Most space, in GiB, that staging (`incoming`, `review`, `quarantine`) may use, reservations included. Used as given. | `150` | never |
+| `MAX_JOB_GIB` | Largest single download, in GiB. At most `MEDIA_DOWNLOADS_MAX_GIB`. Used as given. | `120` | never |
+| `MEDIA_LIBRARY_SOFT_GIB` | Library size, in GiB, above which the marker `/state/markers/library-soft` is written while the library shares its parent's filesystem. Never blocks an import. | `350` | never |
+| `MAX_QUEUE` | Most jobs that are not cancelled, imported or failed. | `100` | never |
+| `SUBMISSIONS_PER_HOUR` | Most jobs one submitter (the owner account or one device) may submit in an hour. | `60` | never |
+| `ALLOW_HTTP` | `true` also accepts `http://` links; `false` accepts only `https://`. | `false` | never |
+| `ALLOWED_PORTS` | Comma-separated ports a submitted link or a redirect may use. | `80,443,8443` | never |
+| `IMPORT_AUTO_ACCEPT` | `true` imports a validated single-video job without waiting for confirmation. | `false` | never |
+| `JELLYFIN_NOTIFY` | Must stay `false`: `--serve` refuses `true`. | `false` | never |
+| `ARIA2_RPC_HOST` | Host name or address of the download engine's JSON-RPC endpoint (letters, digits, `.` and `-`). | `engine-rpc` | never |
+| `ARIA2_RPC_PORT` | Port of that endpoint, 1 to 65535. | `6800` | never |
+| `BACKUP_SLOT_UTC` | Daily time, `HH:MM` in UTC, of the database copy in `/state/backup`. | `03:30` | never |
+| `BACKUP_GRACE_SECONDS` | Seconds after the slot within which the copy counts as on time, 1 to 86400. Until then the health check still accepts the previous day's copy. | `600` | never |
+| `TORBOX_AUTH` | `disabled` turns the TorBox provider off. `query` turns it on, with its API transport and the relay. `bearer` passes `--check-config` but `--serve` refuses it. | `disabled` | never |
+| `TORBOX_LIFETIME_SECONDS` | How long, in seconds, a TorBox download granted through the relay stays valid, 1 to 86400. | none | the provider is enabled |
+| `TORBOX_SPLITS` | Connections per TorBox download, 1 to 4. The relay serves at most four streams in all. | `1` | never |
+| `RELAY_BIND` | IPv4 address the relay listens on (port 6801): the inbox's address on the network it shares with the engine. Same rules as `INBOX_GATEWAY`. | none | the provider is enabled |
+| `RELAY_PEER` | IPv4 address of the engine, the relay's only allowed client. Same rules as `INBOX_GATEWAY`. | none | the provider is enabled |
+
+Numbers are plain decimal integers of at least 1. Flags are `true` or `false`, in any letter case.
+
+## Fixed paths and ports in the container
+
+| Path or port | What the inbox does with it |
+|---|---|
+| `/state` | Its own state: the database `inbox.sqlite`, the lock `.worker.lock`, the copies in `backup/` and the marker files in `markers/`. The folder must exist and be writable; the inbox creates `backup/` and `markers/`. |
+| `/run/secrets` | Four non-empty files: `aria2_rpc_secret`, `inbox_secret_key` and `inbox_link_key` (each 64 hexadecimal characters) and `providers` (TOML; group write and any access for others are refused). |
+| `/data/downloads` | Staging. It must hold the folders `incoming`, `review` and `quarantine`, all on one filesystem. The engine writes each job to `/downloads/<job id>` in its own container, so mount this `incoming` folder there. |
+| `/data/library` | The library. It must hold the marker `.media-library` on the same mount; the inbox creates `temporary/` and the folders below it. |
+| `/run/media-egress` | Read-only proof files, `inbox` and `aria2`, written by an egress filter on the host. Without a fresh proof the inbox makes no outbound request. |
+| port 8080 | The HTTP listener, on all addresses. The gateway reaches every route; `127.0.0.1` gets only `/livez` and `/healthz`. |
+| port 6801 | The TorBox relay, on `RELAY_BIND` only, when the provider is enabled. |
+
+## Before the first start
+
+The inbox does not create these; make them before the first start, writable by the user the
+container runs as:
+
+- `/data/downloads/incoming`, `/data/downloads/review` and `/data/downloads/quarantine`. Without
+  them no download is admitted and the `storage` health check fails.
+- `/data/library/.media-library`, a regular file with the line `library_id=<uuid>` equal to
+  `LIBRARY_ID`. Without it nothing is placed in the library and the `library` health check fails.
+- `/state`, writable.
+- The four files in `/run/secrets`.
+
+## Upgrading from an earlier private build
+
+- `MEDIA_MIN_FREE_GIB`, `MEDIA_DOWNLOADS_MAX_GIB` and `MAX_JOB_GIB` are now used as given. Earlier
+  builds kept the free-space floor at 200 GiB or more, the staging cap at 150 GiB or less and one
+  job at 120 GiB or less, whatever the settings said. Check your values before upgrading.
+- With the TorBox provider enabled, `RELAY_BIND` and `RELAY_PEER` are now required. Earlier builds
+  used fixed addresses; set them to the inbox's and the engine's addresses on their shared network.
+- `ARIA2_RPC_HOST`, `ARIA2_RPC_PORT`, `BACKUP_SLOT_UTC` and `BACKUP_GRACE_SECONDS` are new. Their
+  defaults are the values earlier builds used, so nothing changes if they are left out.
+- Backup file names (`inbox-<date>.sqlite`), marker file names and the marker lines are unchanged.

@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!requirements.txt
+!requirements-test.txt
+!media_inbox/*.py
+!media_inbox/index.html
+!media_inbox/inbox.css
+!media_inbox/inbox.js
+!media_inbox/stream.js
+!media_inbox/manifest.webmanifest
+!media_inbox/icon.svg
+!tests/test_*.py

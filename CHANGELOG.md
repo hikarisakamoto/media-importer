@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to this project are listed here.
+
+## Unreleased
+
+First public import of the inbox, the engine and the command-line client, which so far ran privately.
+There are no released images yet.
+
+### Changed
+
+- The Python package is named `media_inbox` (run it with `python -m media_inbox`).
+- The disk limits `MEDIA_MIN_FREE_GIB`, `MEDIA_DOWNLOADS_MAX_GIB`, `MAX_JOB_GIB` and
+  `MEDIA_LIBRARY_SOFT_GIB` are honoured as given. Before, the free-space floor was never below 200 GiB,
+  the staging cap never above 150 GiB and a single job never above 120 GiB, whatever the settings said.
+- The relay's listening address and its one allowed client are settings: `RELAY_BIND` and `RELAY_PEER`,
+  both IPv4 addresses, required when the provider is enabled. The relay port stays 6801.
+- The engine's RPC address is configurable: `ARIA2_RPC_HOST` (default `engine-rpc`) and `ARIA2_RPC_PORT`
+  (default `6800`).
+- The daily database copy's slot and the grace period the health check allows for it are settings:
+  `BACKUP_SLOT_UTC` (default `03:30`) and `BACKUP_GRACE_SECONDS` (default `600`).
+- The command-line client has no default inbox URL: set `MEDIA_INBOX_URL`. `MEDIA_INBOX_STREAM_JS` tells it
+  where to find `stream.js`.
+- `inbox/Dockerfile` has a default, digest-pinned `PYTHON_IMAGE`, so `docker build inbox/` works with no
+  arguments. That build runs the unit tests in the `test` stage, which alone sets
+  `MEDIA_INBOX_IMAGE_TESTS=1`. The image carries OCI labels; `version`, `revision`, `source` and
+  `licenses` come from build arguments.
+
+### Added
+
+- Documentation: architecture, invariants, HTTP interface, configuration, share targets and contracts in
+  `docs/`, and a Compose example in `examples/compose/`.
+- Continuous integration for public copies of the repository: unit and client tests, both image builds
+  and a check of the tracked files.

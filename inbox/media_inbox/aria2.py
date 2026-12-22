@@ -1,0 +1,248 @@
+"""Single-worker dispatch and recovery. No provider URLs in durable state or diagnostics."""
+
+import hashlib
+import re
+import stat
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .db import Conflict
+from .discard import discard
+from .egress import enforced
+from .security import Vetted
+
+
+@dataclass(frozen=True)
+class Transfer:
+    source: Vetted = field(repr=False)
+    name: str
+    size: int
+    # Provider-scoped strong validator, not a weak ETag or an expiry token.
+    validator: str | None = field(repr=False)
+    range_verified: bool
+    etag: str | None = field(default=None, repr=False)
+    splits: int = 1
+
+    def identity(self):
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,199}", self.name)
+                or self.name.endswith((".", " ", ".aria2"))
+                or type(self.size) is not int or not 0 < self.size < 2**63):
+            raise Conflict("Invalid transfer metadata")
+        if not self.validator or self.validator.startswith("W/"):
+            return None
+        return hashlib.sha256(self.validator.encode()).hexdigest()
+
+
+def _size(path, *, directory=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if directory:
+        if stat.S_ISDIR(info.st_mode):
+            return info.st_size
+    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        return info.st_size
+    raise Conflict("Unsafe staging path")
+
+
+def classify(code):
+    # 22 includes 403 and 410 but does not prove expiry. Re-probe outside RPC.
+    if code in {"22", "24", "3"}:
+        return "recheck-source"
+    if code == "9":
+        return "space"
+    if code in {"2", "5", "6", "19", "29"}:
+        return "retry"
+    return "review"
+
+
+class Driver:
+    def __init__(self, queue, rpc, *, storage, gate=enforced, incoming=Path("/data/downloads/incoming"),
+                 clock=time.monotonic):
+        self.queue, self.rpc, self.gate = queue, rpc, gate
+        self.storage = storage
+        self.incoming, self.clock = incoming, clock
+        self.next_poll = 0
+        self.lock = threading.Lock()
+
+    def _check(self, job_id, size):
+        if self.gate(job_id, size) is not True:
+            raise Conflict("Transfer gates closed")
+
+    def dispatch(self, job_id, transfer):
+        with self.lock:
+            return self._dispatch(job_id, transfer)
+
+    def _dispatch(self, job_id, transfer):
+        job = self.queue.get(job_id)
+        if job["state"] != "resolving":
+            raise Conflict("Not resolving")
+        if type(transfer.size) is not int or not 0 < transfer.size <= self.storage.maximum:
+            self.queue.transition(job_id, "waiting-space")
+            return None
+        identity = transfer.identity()
+        if type(transfer.splits) is not int or not 1 <= transfer.splits <= 4:
+            raise Conflict("Invalid connection limit")
+        if transfer.etag is not None and not re.fullmatch(r'"[!#-~]{1,256}"', transfer.etag):
+            raise Conflict("Invalid validator")
+        self._check(job_id, transfer.size)
+        rows = self.rpc.snapshot()
+        directory = f"/downloads/{job_id}"
+        if any(row["dir"] == directory and row["status"] in {"active", "waiting", "paused"}
+               for row in rows.values()):
+            raise Conflict("Transfer still present")
+        local = self.incoming / job_id
+        _size(local, directory=True)
+        data = _size(local / transfer.name)
+        control = _size(local / (transfer.name + ".aria2"))
+        prior = job["transfer_name"] is not None
+        if ((prior and (job["transfer_name"], job["expected_size"], job["transfer_identity"])
+             != (transfer.name, transfer.size, identity))
+                or ((data is not None or control is not None) and not (
+                    prior and identity and transfer.range_verified is True and control
+                    and data is not None and data <= transfer.size))):
+            self.queue.transition(job_id, "review")
+            return None
+        gid = self.queue.prepare_dispatch(job_id, transfer.size, name=transfer.name, identity=identity,
+                                          storage=self.storage)
+        if gid is None:
+            return None
+        connections = str(transfer.splits) if transfer.range_verified and transfer.etag else "1"
+        options = {"gid": gid, "dir": directory, "out": transfer.name, "split": connections,
+                   "expected-size": str(transfer.size),
+                   "max-connection-per-server": connections, "max-tries": "1",
+                   "continue": "true" if control else "false", "always-resume": "true",
+                   "allow-overwrite": "false", "auto-file-renaming": "false"}
+        if transfer.etag:
+            options["expected-etag"] = transfer.etag
+        self._check(job_id, transfer.size)
+        # A lost response leaves an unknown intent. Never issue a second add on timeout.
+        if self.rpc.call("addUri", [transfer.source.destination.url], options) != gid:
+            raise Conflict("Dispatch outcome unknown")
+        self.queue.reconcile(job_id, gid, found=True)
+        return gid
+
+    def poll(self):
+        with self.lock:
+            self._poll()
+
+    def control(self, job_id, action):
+        with self.lock:
+            self.queue.request_control(job_id, action)
+            self._poll(force=True)
+            if self.queue.get(job_id)["control"]:
+                self.next_poll = 0
+
+    def _poll(self, force=False):
+        now = self.clock()
+        if not force and now < self.next_poll:
+            return
+        if not force:
+            self.next_poll = now + 5
+        with self.queue._connection() as db:
+            jobs = db.execute("""SELECT * FROM jobs WHERE dispatch_status='unknown'
+                                 OR control IS NOT NULL OR state IN ('downloading','paused')""").fetchall()
+        rows = self.rpc.snapshot()
+        healthy = self.storage.healthy()
+        allowed = self.gate(None, 0) is True
+        owned = {j["dispatch_key"]: "/downloads/" + j["id"] for j in jobs}
+        orphan = False
+        for gid, row in rows.items():
+            if row["status"] in {"active", "waiting", "paused"} and owned.get(gid) != row["dir"]:
+                if row["status"] != "paused":
+                    self.rpc.call("forcePause", gid)
+                orphan = True
+        for job in jobs:
+            gid = job["dispatch_key"]
+            row = rows.get(gid)
+            directory = "/downloads/" + job["id"]
+            if job["control"] in {"cancel", "keep"} and any(
+                    key != gid and r["dir"] == directory and r["status"] in {"active", "waiting", "paused"}
+                    for key, r in rows.items()):
+                raise Conflict("Unowned writer")
+            if row and row["dir"] != owned[gid]:
+                raise Conflict("Transfer directory mismatch")
+            if job["dispatch_status"] == "unknown":
+                self.queue.reconcile(job["id"], gid, found=row is not None)
+                if not row:
+                    continue
+                job = self.queue.get(job["id"])
+            if (row and row["status"] in {"active", "waiting"}
+                    and job["control"] not in {"cancel", "keep"}
+                    and (not healthy or not allowed
+                         or int(row["totalLength"]) not in (0, job["expected_size"])
+                         or int(row["completedLength"]) > job["expected_size"])):
+                self.rpc.call("forcePause", gid)
+                continue
+            if (not healthy or not allowed) and job["control"] == "resume":
+                continue
+            self._observe(job, row)
+        if orphan:
+            raise Conflict("Unowned transfer requires review")
+
+    def _observe(self, job, row):
+        jid, gid = job["id"], job["aria2_gid"]
+        status = row["status"] if row else "missing"
+        live = status in {"active", "waiting", "paused"}
+        action = job["control"]
+        if action == "retry":
+            self.queue.finish_control(jid, action)
+            return
+        if action in {"cancel", "keep"}:
+            if live:
+                self.rpc.call("forceRemove", gid)
+                return
+            if action == "cancel":
+                discard(self.incoming, job)
+            self.queue.finish_control(jid, action)
+            return
+        if action == "pause" or (job["state"] == "paused" and not action):
+            if live and status != "paused":
+                self.rpc.call("forcePause", gid)
+            elif action:
+                self.queue.finish_control(jid, action)
+            return
+        if action == "resume":
+            self._check(jid, job["expected_size"])
+            if live:
+                # The URL may have expired while paused. Wait for a later snapshot
+                # to prove the writer stopped before obtaining a fresh source.
+                self.rpc.call("forceRemove", gid)
+                return
+            self.queue.finish_control(jid, action)
+            if status == "removed":
+                self.queue.transition(jid, "link-expired")
+                return
+        if status == "paused":
+            self.queue.request_control(jid, "pause")
+            self.queue.finish_control(jid, "pause")
+            return
+        if live:
+            with self.queue._write() as db:
+                db.execute("""UPDATE jobs SET bytes_done=?, updated_at=?
+                              WHERE id=? AND aria2_gid=? AND state='downloading'""",
+                           (int(row["completedLength"]), self.queue.clock(), jid, gid))
+            return
+        if status == "complete":
+            path = self.incoming / jid
+            _size(path, directory=True)
+            size = job["expected_size"]
+            valid = (size == int(row["completedLength"]) == int(row["totalLength"])
+                     and _size(path / job["transfer_name"]) == size
+                     and _size(path / (job["transfer_name"] + ".aria2")) is None)
+            self.queue.transition(jid, "verifying" if valid else "review")
+            return
+        reason = "missing" if not row else classify(row.get("errorCode"))
+        if reason == "retry":
+            self.queue.fail_attempt(jid)
+        elif reason == "recheck-source" and job["provider"] in {"direct", "volatile"}:
+            self.queue.recheck_direct(jid)
+        elif reason == "recheck-source" and job["provider"] == "torbox":
+            self.queue.fail_attempt(jid)
+        elif reason in {"missing", "recheck-source"}:
+            self.queue.transition(jid, "link-expired")
+        else:
+            self.queue.transition(jid, "review")

@@ -1,0 +1,403 @@
+"""Job routes for an HTTP adapter. No listener or provider traffic on import."""
+
+import html
+import json
+import re
+import sqlite3
+from pathlib import Path
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qsl
+
+from .auth import COOKIE, Denied, Request, _cookie
+from .db import Admission, Capacity, Conflict, Duplicate, STATES
+from .direct import Held, Rejected, Retry
+from .inputs import Resubmit, torbox_ref
+from .rpc import RpcError
+from .security import parse, system_resolve, vet
+from .share import preview
+
+MAX_BODY = 64 * 1024
+CATEGORIES = {"movie", "series", "anime", "documentary", "video", "auto"}
+PUBLIC = ("id,state,created_at,updated_at,category_hint,provider,expected_size,bytes_done,attempts,"
+          "last_error_code,next_attempt_at,review_reason")
+REVIEW = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})/(fix|release|inspect|discard)")
+JOB = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})(?:/(pause|resume|retry|cancel))?")
+DEVICE = re.compile(r"/api/v1/devices/([a-z0-9][a-z0-9_-]{0,62})(/rotate)?")
+ASSETS = {"/": ("index.html", "text/html"), "/inbox.js": ("inbox.js", "text/javascript"),
+          "/stream.js": ("stream.js", "text/javascript"),
+          "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+          "/icon.svg": ("icon.svg", "image/svg+xml"),
+          "/inbox.css": ("inbox.css", "text/css")}
+
+
+def account(auth, request, method, path, stream, length, *, catalogue=False):
+    """Return status, JSON and a separate Set-Cookie value. None delegates to Jobs."""
+    if not length and method == "GET":
+        if path == "/api/v1/session":
+            name = auth.authorize(request, "status")
+            result = {"name": name}
+            if catalogue:
+                result["match"] = True
+                if name == "owner":
+                    result["catalogue"] = True
+            return 200, result, None
+        if path == "/api/v1/devices":
+            return 200, {"devices": list(map(dict, auth.devices(request)))}, None
+    if method == "POST":
+        if path in {"/api/v1/login", "/api/v1/setup", "/api/v1/devices"}:
+            data = _body(stream, length)
+            if len(data) != 1 or not isinstance(next(iter(data.values())), str):
+                raise Denied(400)
+            if path.endswith("/setup") and "password" in data:
+                auth.setup(request, data["password"])
+                return 201, {"created": True}, None
+            if path.endswith("/login") and set(data) <= {"password", "token"}:
+                return 200, {"signed_in": True}, auth.login(request, **data)
+            if path.endswith("/devices") and "name" in data:
+                return 201, {"token": auth.issue(request, data["name"])}, None
+            raise Denied(400)
+        if path == "/api/v1/logout" and not length:
+            return 204, None, auth.logout(request)
+    if not length and (match := DEVICE.fullmatch(path)):
+        name, rotate = match.groups()
+        if rotate and method == "POST":
+            return 200, {"token": auth.issue(request, name, rotate=True)}, None
+        if not rotate and method == "DELETE":
+            auth.revoke(request, name)
+            return 204, None, None
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError
+        result[key] = value
+    return result
+
+
+def _body(stream, length):
+    if length > MAX_BODY:
+        raise Denied(413)
+    if length <= 0:
+        raise Denied(400)
+    raw = stream.read(length)
+    try:
+        if len(raw) != length:
+            raise ValueError
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+        if not isinstance(data, dict):
+            raise ValueError
+        return data
+    except (ValueError, RecursionError):
+        raise Denied(400) from None
+
+
+class Jobs:
+    def __init__(self, auth, inputs, providers, settings, *, resolve=system_resolve, cleanup=None,
+                 driver=None, limits=None, health=None, torbox=None, organiser=None):
+        self.organiser = organiser
+        self.torbox = torbox
+        self.health = health
+        self.auth, self.inputs, self.providers = auth, inputs, providers
+        self.queue = inputs.queue
+        self.settings, self.resolve = settings, resolve
+        self.cleanup = cleanup
+        self.driver, self.limits = driver, limits
+
+    def handle(self, request, method, target, stream=None, length=0):
+        """Adapter supplies a verified Request and single decimal Content-Length."""
+        try:
+            return self._route(request, method, target, stream, length)
+        except Denied as exc:
+            return exc.status, {"error": {400: "bad-request", 401: "unauthorized",
+                                          403: "forbidden", 413: "body-too-large"}[exc.status]}
+        except Duplicate as exc:
+            return 409, {"duplicate_of": exc.job_id}
+        except Capacity as exc:
+            return 429, {"error": str(exc)}
+        except Retry as exc:
+            return 429, {"error": "provider-backoff", "retry_after": exc.args[0]}
+        except Rejected as exc:
+            return 422, {"error": exc.args[0]}
+        except Conflict:
+            return 409, {"error": "invalid-state"}
+        except KeyError:
+            return 404, {"error": "not-found"}
+        except (Held, Resubmit, OSError, sqlite3.Error, RpcError):
+            return 503, {"error": "unavailable"}
+        except ValueError:
+            return 422, {"error": "unsupported", "reason": "invalid-input"}
+
+    def _route(self, request, method, target, stream, length):
+        if method == "GET" and target == "/livez":
+            return 200, {"live": True}
+        if method == "GET" and target in ("/healthz", "/api/v1/healthz"):
+            checks = self.health.check() if self.health else {"configured": False}
+            reasons = [name for name, ok in checks.items() if ok is not True]
+            ready = bool(checks) and not reasons
+            return (200 if ready else 503), {"ready": ready, "reasons": reasons, "checks": checks}
+        path, _, query = target.partition("?")
+        if not path.startswith("/api/v1/"):
+            raise KeyError
+        path = path[7:]
+        if self.limits and method == "PUT" and path == "/settings/limits" and not query:
+            self.auth.authorize(request, "write-limits")
+            data = _body(stream, length)
+            if set(data) != {"max_concurrent", "max_download_mbps"}:
+                raise Denied(400)
+            return 200, self.limits.set(**data)
+        if method == "POST" and not query and path.startswith("/imports/"):
+            name = self.auth.authorize(request, "imports")
+            if path == "/imports/canary":
+                return self._submit(name, _body(stream, length), canary=True)
+            if path == "/imports/resume" and not length:
+                return 200, self.queue.maintenance("resume")
+            if path == "/imports/pause":
+                data = _body(stream, length) if length else {}
+                if data and (set(data) != {"migration"} or type(data["migration"]) is not bool):
+                    raise Denied(400)
+                hold = self.queue.maintenance("migration" if data.get("migration") else "pause")
+                return (202 if hold["active"] else 200), hold
+            raise Denied(400)
+        if self.cleanup and method == "POST" and not query and path.startswith("/cleanup/"):
+            self.auth.authorize(request, "cleanup")
+            if path == "/cleanup/items" and not length:
+                return 200, {"items": self.cleanup.items(request)}
+            data = _body(stream, length)
+            if not all(isinstance(value, str) for value in data.values()):
+                raise Denied(400)
+            if path == "/cleanup/select" and set(data) == {"job_id", "source"}:
+                return 200, self.cleanup.select(request, **data)
+            if path == "/cleanup/confirm" and set(data) == {"confirm"}:
+                self.cleanup.confirm(request, data["confirm"])
+                return 200, {"removed": True}
+            raise Denied(400)
+        if self.torbox and method == "POST" and not query and path.startswith("/torbox/"):
+            if path == "/torbox/matches" and not length:
+                self.auth.authorize(request, "submit")
+                return 200, self.torbox.catalogue()
+            self.auth.authorize(request, "provider")
+            if path == "/torbox/catalogue" and not length:
+                return 200, self.torbox.catalogue()
+            data = _body(stream, length)
+            if path == "/torbox/lookup" and set(data) == {"value"}:
+                return 200, self.torbox.prepare_remote(data["value"])
+            if (path == "/torbox/create" and set(data) == {"value", "confirm"}
+                    and isinstance(data["confirm"], str)):
+                result = self.torbox.prepare_remote(**data)
+                return (202 if result["result"] == "unknown" else 200), result
+            if not isinstance(data.get("job_id"), str):
+                raise Denied(400)
+            if path == "/torbox/files" and set(data) == {"job_id"}:
+                return 200, self.torbox.choices(data["job_id"])
+            if path == "/torbox/select" and set(data) == {"job_id", "source"}:
+                self.torbox.select(data["job_id"], data["source"])
+                return 202, {"id": data["job_id"]}
+            raise Denied(400)
+        if self.organiser and method == "POST" and not query and (match := REVIEW.fullmatch(path)):
+            jid, action = match.groups()
+            self.auth.authorize(request, "fix" if action in {"inspect", "discard"} else action)
+            if action == "inspect":
+                if length:
+                    raise Denied(400)
+                return 200, self.organiser.held(jid)
+            data = {} if action == "release" and not length else _body(stream, length)
+            if action == "discard":
+                if set(data) != {"confirm"} or not data["confirm"]:
+                    raise Denied(400)
+                return 200, self.organiser.held(jid, data["confirm"])
+            state = self.organiser.request(jid, action, data)
+            return (200 if state == "imported" else 202), {"id": jid, "state": state}
+        if method == "POST" and path == "/jobs" and not query:
+            name = self.auth.authorize(request, "submit")
+            return self._submit(name, _body(stream, length))
+        if length:
+            raise Denied(400)
+        if method == "GET" and path == "/jobs":
+            self.auth.authorize(request, "list")
+            return self._list(query)
+        keep = query == "keep=1" and method == "POST" and path.endswith("/cancel")
+        if query and not keep:
+            raise Denied(400)
+        if method == "GET" and path == "/status":
+            self.auth.authorize(request, "status")
+            with self.queue._connection() as db:
+                counts = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
+            return 200, {"counts": counts, "imports": self.queue.maintenance(),
+                         "limits": self.limits.get() if self.limits else None,
+                         "max_queue": self.settings.max_queue,
+                         "submissions_per_hour": self.settings.submissions_per_hour}
+        match = JOB.fullmatch(path)
+        if match:
+            job_id, action = match.groups()
+            if method == "GET" and not action:
+                self.auth.authorize(request, "details")
+                with self.queue._connection() as db:
+                    row = db.execute(f"SELECT {PUBLIC} FROM jobs WHERE id=?", (job_id,)).fetchone()
+                    if not row:
+                        raise KeyError
+                    events = db.execute("""
+                        SELECT at,from_state,to_state FROM events WHERE job_id=?
+                        ORDER BY seq DESC LIMIT 100
+                    """, (job_id,)).fetchall()
+                return 200, {**row, "events": list(map(dict, reversed(events)))}
+            if method == "POST" and action:
+                self.auth.authorize(request, action)
+                if keep:
+                    action = "keep"
+                if self.driver:
+                    self.driver.control(job_id, action)
+                else:
+                    self.queue.request_control(job_id, action)
+                return 202, {"id": job_id, "control": action}
+        raise KeyError
+
+    def _list(self, query):
+        params = _unique(parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2))
+        state, limit = params.pop("state", None), params.pop("limit", "50")
+        if (params or (state is not None and state not in STATES)
+                or not re.fullmatch(r"[1-9][0-9]?|100", limit)):
+            raise ValueError
+        with self.queue._connection() as db:
+            rows = db.execute(f"""
+                SELECT {PUBLIC} FROM jobs WHERE (? IS NULL OR state=?)
+                ORDER BY seq DESC LIMIT ?
+            """, (state, state, int(limit)))
+            return 200, {"jobs": list(map(dict, rows))}
+
+    def _submit(self, name, data, *, canary=False):
+        category = data.pop("category", "auto")
+        title = data.pop("title", "")
+        profile = data.pop("auth_profile", "")
+        if (not isinstance(category, str) or category not in CATEGORIES
+                or not isinstance(title, str) or len(title) > 200 or not title.isprintable()
+                or "://" in title or not isinstance(profile, str)):
+            raise ValueError
+        admission = Admission(self.settings.max_queue, self.settings.submissions_per_hour,
+                              category, title or None, profile or None, canary)
+        if set(data) == {"url"} and isinstance(data["url"], str):
+            if ref := torbox_ref(data["url"]):
+                data = {"source": ref}
+        if set(data) == {"url"} and isinstance(data["url"], str):
+            dest = parse(data["url"], self.inputs.policy)
+            if profile:
+                self.providers.headers_for(dest.host, profile)
+            vet(dest, self.resolve)
+            job_id = self.inputs.direct(data["url"], submitter=name, admission=admission)
+        elif set(data) == {"source"} and isinstance(data["source"], dict) and not profile:
+            source = data["source"]
+            if (source.get("type") != "torbox" or set(source) - {"kind"} not in
+                    ({"type", "item"}, {"type", "item", "file"}) or
+                    ("file" in source and source["file"] is None)):
+                raise ValueError
+            self.providers.require_torbox()
+            job_id = self.inputs.torbox(source["item"], source.get("file"),
+                                        submitter=name, admission=admission, kind=source.get("kind", "torrent"))
+        else:
+            raise ValueError
+        return 201, {"id": job_id, "state": "queued"}
+
+
+class JobHandler(BaseHTTPRequestHandler):
+    """Single request per connection. The embedding server owns jobs and peer trust."""
+
+    timeout = 10
+
+    def log_message(self, *args):
+        # BaseHTTPRequestHandler otherwise logs the entire request target.
+        pass
+
+    def send_error(self, code, message=None, explain=None):
+        self._reply(code, {"error": "bad-request"})
+
+    def _reply(self, status, result, cookie=None, mime="application/json"):
+        self.close_connection = True
+        if status == 401 and "Cookie" in self.headers and "Authorization" not in self.headers:
+            cookie = _cookie("", 0)
+        data = result if isinstance(result, bytes) else json.dumps(result).encode()
+        self.send_response(status)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        if status != 204:
+            self.send_header("Content-Type", mime + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; "
+                         "style-src 'self'; connect-src 'self'; manifest-src 'self'; img-src 'self'; "
+                         "frame-ancestors 'none'; "
+                         "base-uri 'none'; form-action 'none'")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD" and status != 204:
+            self.wfile.write(data)
+
+    def _request(self):
+        headers = self.headers
+        names = [name.lower() for name in headers]
+        if (len(names) != len(set(names)) or "transfer-encoding" in names
+                or "content-encoding" in names or headers.defects
+                or any("\n" in v or "\r" in v for v in headers.values())):
+            raise ValueError
+        length = headers.get("Content-Length", "0")
+        if not re.fullmatch("[0-9]{1,10}", length):
+            raise ValueError
+        if self.command == "POST" and self.path == "/share":
+            if not 0 < int(length) <= MAX_BODY or headers.get_content_type() != "application/x-www-form-urlencoded":
+                raise ValueError
+        elif int(length) and headers.get_content_type() != "application/json":
+            raise ValueError
+        token = None
+        if "authorization" in names:
+            scheme, _, token = headers["Authorization"].partition(" ")
+            if scheme.lower() != "bearer" or not token:
+                raise ValueError
+        raw = headers.get("Cookie", "")
+        if sum(part.partition("=")[0].strip() == COOKIE for part in raw.split(";")) > 1:
+            raise ValueError
+        cookies = SimpleCookie(raw)
+        cookie = cookies[COOKIE].value if COOKIE in cookies else None
+        forwarded = any(n == "forwarded" or n.startswith("x-forwarded-") for n in names)
+        request = Request(headers.get("Origin"), token, cookie, forwarded,
+                          self.client_address[0] in self.server.trusted_peers,
+                          self.client_address[0] in getattr(self.server, "setup_peers", ()))
+        return request, int(length)
+
+    def do_GET(self):
+        try:
+            request, length = self._request()
+            if self.command == "POST" and self.path == "/share":
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise ValueError
+                url = preview(raw, self.headers["Content-Type"], self.server.jobs.inputs.policy)
+                page = Path(__file__).with_name("index.html").read_bytes()
+                self._reply(200, page.replace(b"<!-- preview -->", html.escape(url).encode()),
+                            mime="text/html")
+                return
+            if self.command == "GET" and not length and self.path in ASSETS:
+                name, mime = ASSETS[self.path]
+                self._reply(200, Path(__file__).with_name(name).read_bytes(), mime=mime)
+                return
+            result = account(self.server.jobs.auth, request, self.command, self.path, self.rfile, length,
+                             catalogue=getattr(self.server.jobs, "torbox", None) is not None)
+            if result:
+                self._reply(*result)
+                return
+        except Denied as exc:
+            self._reply(exc.status, {"error": "account-request-denied"})
+            return
+        except (sqlite3.Error, OSError):
+            self._reply(503, {"error": "unavailable"})
+            return
+        except (ValueError, CookieError):
+            self._reply(400, {"error": "bad-request"})
+            return
+        self._reply(*self.server.jobs.handle(request, self.command, self.path, self.rfile, length))
+
+    do_POST = do_GET
+    do_PUT = do_GET
+    do_DELETE = do_GET

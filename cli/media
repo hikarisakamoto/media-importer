@@ -1,0 +1,620 @@
+#!/usr/bin/env bash
+# media: command-line client for the media inbox HTTP API (/api/v1). Needs bash, curl and jq.
+#
+# Install with install.sh beside this file: it puts this file in PREFIX/bin (default ~/.local/bin), links the
+# short names mimport and media-add, -status, -list, -show, -pause, -resume, -retry, -cancel, -fix, -release,
+# -limits and -imports to it, and puts the decoder stream.js in PREFIX/lib/media-inbox. `media-add ...` is
+# `media add ...`; the name of the link picks the command. mimport and `media add --stream -` need Node.js
+# and stream.js (see locate_stream); MEDIA_INBOX_STREAM_JS names another copy of it.
+#
+# Settings, in this order: environment, then ~/.config/media-inbox/config, then the default if there is one.
+#   MEDIA_INBOX_URL         url=         none: required                 (https://host[:port], no path)
+#   MEDIA_INBOX_TOKEN_FILE  token_file=  ~/.config/media-inbox/token    (a device token; your file, mode 600)
+#   MEDIA_INBOX_CA          cacert=      the system store               (the gateway's root certificate)
+#   MEDIA_INBOX_CONFIG      another config file. Lines are key=value, no quotes; # starts a comment.
+# With no inbox URL, every command that talks to the inbox exits 2 before sending anything.
+# Plain http is accepted only for 127.0.0.1 and [::1] (a local stub); certificate checks are never turned off.
+#
+# Use the prompt or stdin for private links; explicit arguments appear in history and argv.
+# The token reaches curl as a header file on a descriptor, request
+# bodies go to curl on stdin, and a URL goes to jq on a descriptor. `media-add -` reads the URL from stdin, so
+# it stays out of the shell history and the process list as well.
+#
+# --owner, as the first argument (`media --owner limits -m 200`, `media-limits --owner -m 200`), does the call
+# as the owner instead of with the device token: fix, release, limits changes and imports need that. It asks
+# for the owner password on the terminal without showing it (stdin must be a terminal), signs in over https
+# only (POST /login, Origin = the inbox URL), keeps the session cookie in a shell variable and signs out
+# (POST /logout) when the program ends, also after an error or a signal. The password and the cookie are
+# never exported, written to a file or put on a command line, and the token file is not read.
+#
+# Exit: 0 done; 2 usage or configuration; 3 no HTTP answer (DNS, connection, TLS, timeout); 4 HTTP 401/403;
+# 5 HTTP 409; 6 HTTP 400/413/422; 7 anything else. On an HTTP error the server's JSON object is printed on
+# stdout as one ASCII line, and one summary line goes to stderr.
+set +x  # a trace would print secrets
+set -euo pipefail
+umask 077
+export LC_ALL=C
+
+JOB='^[0-9A-HJKMNP-TV-Z]{26}$'
+SECRET='^[A-Za-z0-9_-]{43}$'
+COOKIE='^__Host-inbox=([A-Za-z0-9_-]{43}\.[0-9a-f]{64})(;|$)'
+HTTPS='^https://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?$'
+LOOPBACK='^http://(127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?$'
+SAFE='def safe: tostring | gsub("[^ -~]"; "?");'
+LIMITS='"limits: \(.max_concurrent) transfers, "
+        + (if .max_download_mbps == 0 then "unlimited" else "\(.max_download_mbps) Mbit/s" end)'
+HOLD='"imports: " + (if .paused then "paused" + (if .migration then " (migration)" else "" end) else "open" end)
+      + (if .active then ", active \(.active | safe)" else "" end)
+      + (if .canary then ", canary \(.canary | safe)" else "" end)'
+READY='' BASE='' SCHEME='' CA='' TOKEN='' CODE='' BODY=''
+AUTH=device ORIGIN='' SESSION='' DUMP='' HEAD=''
+
+usage() {
+  cat <<'U'
+usage: media [--owner] COMMAND ...    or by short name: media-add, media-status, media-list, ...
+       media add [-c|--category movie|series|anime|documentary|video|auto] [-t|--title HINT]
+                 [-a|--auth-profile NAME] URL | torbox:ITEM[/FILE] | -
+           "-" reads one ordinary URL from stdin: use it for a link with a key in it
+       mimport [URL|-]         paste privately or pipe a Stremio video download link; queue one exact match
+       media add --stream -    check locally with Node.js; nothing is sent
+       media add torbox:ITEM/FILE    confirm the matching IDs from TorBox separately
+       media status                          job counts, import hold, limits
+       media list [STATE | --state STATE] [-n|--limit 1..100]
+       media show ID                         one job with its events (JSON)
+       media pause|resume|retry ID
+       media cancel [-k|--keep] ID           --keep leaves the partial file in review
+       media fix ID --confirm                accept the proposed names
+       media fix ID --movie TITLE [--year Y] | --series TITLE --season S --episode E
+           short: -n TITLE -y YEAR -s SEASON -e EPISODE [-T movie|series|...]
+       media release ID                      quarantine to review, after inspection
+       media limits [-j|--concurrent 1..10] [-m|--mbps 0..10000]     0 = unlimited
+       media imports pause [--migration] | resume | status
+fix, release, limits changes and imports need owner rights: a device token gets HTTP 403 (exit 4).
+--owner, first (media --owner fix ..., media-fix --owner ...), asks for the owner password on the
+terminal, signs in over https for this one call and signs out when it ends.
+Exit: 2 usage/config, 3 no answer, 4 HTTP 401/403, 5 HTTP 409, 6 HTTP 400/413/422, 7 other.
+U
+}
+
+die() { printf 'media: %s\n' "$*" >&2; exit 2; }
+bad() { printf 'media: %s (see: media help)\n' "$*" >&2; exit 2; }
+unreadable() { printf 'media: HTTP %s with an answer this client cannot read\n' "$CODE" >&2; exit 7; }
+number() { [[ $1 =~ ^(0|[1-9][0-9]{0,4})$ ]] && (($1 >= $2 && $1 <= $3)); }
+job() { [[ $1 =~ $JOB ]] || bad "not a job id"; }
+
+# Turn --name=value into --name value, up to a "--".
+ARGS=()
+split() {
+  ARGS=()
+  while (($#)); do
+    case $1 in
+      --) ARGS+=("$@"); return;;
+      --*=*) ARGS+=("${1%%=*}" "${1#*=}");;
+      *) ARGS+=("$1");;
+    esac
+    shift
+  done
+}
+
+setup() {
+  if [[ -n $READY ]]; then return; fi
+  command -v curl >/dev/null || die "curl is needed"
+  command -v jq >/dev/null || die "jq is needed"
+  local home=${HOME:-} config=${MEDIA_INBOX_CONFIG:-} url='' token_file='' cacert='' line key value info seen=' '
+  if [[ -z $config && -n $home && -e $home/.config/media-inbox/config ]]; then
+    config=$home/.config/media-inbox/config
+  fi
+  if [[ -n $config ]]; then
+    info=$(stat -L -c '%a %u %F' -- "$config" 2>/dev/null) || die "cannot read the config file $config"
+    [[ $info =~ ^([0-7]+)\ $UID\ regular\ (empty\ )?file$ ]] && (((8#${BASH_REMATCH[1]} & 8#22) == 0)) \
+      || die "$config must be a regular file of yours that no one else can write"
+    while IFS= read -r line || [[ -n $line ]]; do
+      line=${line%$'\r'}
+      if [[ $line =~ ^[[:space:]]*(#.*)?$ ]]; then continue; fi
+      [[ $line =~ ^[[:space:]]*([a-z_]+)[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]] \
+        || die "$config: a line is not key=value"
+      key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+      [[ $seen != *" $key "* ]] || die "$config: $key is set twice"
+      seen+="$key "
+      if [[ $key != url && $value == '~/'* ]]; then value=$home/${value#'~/'}; fi
+      case $key in
+        url) url=$value;; token_file) token_file=$value;; cacert) cacert=$value;;
+        *) die "$config: unknown key $key";;
+      esac
+    done <"$config"
+  fi
+  url=${MEDIA_INBOX_URL:-$url}
+  [[ -n $url ]] || die "no inbox URL: set MEDIA_INBOX_URL, or url= in ${config:-~/.config/media-inbox/config}"
+  token_file=${MEDIA_INBOX_TOKEN_FILE:-${token_file:-${home:+$home/.config/media-inbox/token}}}
+  CA=${MEDIA_INBOX_CA:-$cacert}
+
+  url=${url%/}
+  if [[ $url =~ $HTTPS ]]; then SCHEME=https
+  elif [[ $url =~ $LOOPBACK ]]; then SCHEME=http
+  else die "the inbox URL must be https://host[:port] without a path (http only for 127.0.0.1 or [::1])"
+  fi
+  BASE=$url/api/v1
+  if [[ -n $CA && ! (-f $CA && -r $CA) ]]; then die "cannot read the CA file $CA"; fi
+
+  if [[ $AUTH == owner ]]; then
+    [[ $SCHEME == https ]] || die "--owner needs an https inbox URL"
+    [[ -t 0 ]] || die "--owner reads the password from the terminal, and stdin is not one"
+    ORIGIN=$url
+    login
+    READY=1
+    return
+  fi
+  local fd rest=''
+  [[ -n $token_file ]] || die "no token file is set"
+  [[ -e $token_file ]] || die "no token: create a device in the inbox page and save its token to $token_file (mode 600)"
+  { exec {fd}<"$token_file"; } 2>/dev/null || die "cannot read $token_file"
+  # Checked and read through the one descriptor, so what was checked is what is read.
+  info=$(stat -L -c '%a %u %F' "/dev/fd/$fd" 2>/dev/null) || die "cannot check $token_file"
+  [[ $info =~ ^[46]00\ $UID\ regular\ (empty\ )?file$ ]] \
+    || die "$token_file must be a regular file of yours with mode 600"
+  IFS= read -r TOKEN <&"$fd" || true
+  IFS= read -r rest <&"$fd" || true
+  exec {fd}<&-
+  TOKEN=${TOKEN%$'\r'}
+  [[ -z $rest && $TOKEN =~ $SECRET ]] || die "$token_file does not hold one device token"
+  READY=1
+}
+
+# What says who is asking, as header lines for curl to read from a descriptor.
+credentials() {
+  if [[ $AUTH == device ]]; then
+    printf 'Authorization: Bearer %s\n' "$TOKEN"
+    return
+  fi
+  printf 'Origin: %s\n' "$ORIGIN"
+  if [[ -n $SESSION ]]; then printf 'Cookie: __Host-inbox=%s\n' "$SESSION"; fi
+}
+
+# http METHOD PATH [JSON]: one request. CODE and BODY hold the answer, and HEAD its header block when DUMP
+# is set. No HTTP answer ends the program with exit 3.
+http() {
+  local method=$1 path=$2 raw status=0
+  local curl=(curl -q -g -sS --proto "=$SCHEME" --connect-timeout 10 --max-time 30 --max-filesize 1048576
+              -H 'Accept: application/json' -w '\n%{http_code}')
+  if [[ $method != GET ]]; then curl+=(-X "$method"); fi
+  if [[ -n $CA ]]; then curl+=(--cacert "$CA"); fi
+  if [[ -n $DUMP ]]; then curl+=(-D - --suppress-connect-headers); fi
+  # The header file is a process substitution on the command itself, so it lives exactly as long as curl.
+  if (($# == 3)); then
+    raw=$(printf '%s' "$3" | "${curl[@]}" -H 'Content-Type: application/json' --data-binary @- \
+      -H @<(credentials) "$BASE$path") || status=$?
+  else
+    raw=$("${curl[@]}" -H @<(credentials) "$BASE$path" </dev/null) || status=$?
+  fi
+  CODE=${raw##*$'\n'} BODY='' HEAD=''
+  if [[ $raw == *$'\n'* ]]; then BODY=${raw%$'\n'*}; fi
+  if ((status)) || [[ ! $CODE =~ ^[1-5][0-9][0-9]$ ]]; then
+    printf 'media: no HTTP answer from %s (curl exit %d)\n' "$BASE" "$status" >&2
+    exit 3
+  fi
+  if [[ -n $DUMP ]]; then  # header blocks come first, each closed by an empty line; skip any 1xx block
+    BODY=${BODY//$'\r'/}
+    while [[ $BODY == *$'\n\n'* ]]; do
+      HEAD=${BODY%%$'\n\n'*} BODY=${BODY#*$'\n\n'}
+      [[ $HEAD =~ ^HTTP/[0-9.]+\ 1[0-9][0-9] ]] || break
+    done
+  fi
+}
+
+# End the program for an HTTP status that is not a success: body on stdout, summary on stderr.
+refuse() {
+  local status=7 text json detail=''
+  case $CODE in
+    401) status=4
+      if [[ -n $DUMP ]]; then text="the password was refused"
+      elif [[ $AUTH == owner ]]; then text="the owner session was refused"
+      else text="the token was refused"; fi;;
+    403) status=4
+      if [[ $AUTH == owner ]]; then text="refused: the inbox URL in use must be exactly the inbox's public origin"
+      else text="not allowed: owner-only actions cannot be done with a device token (see --owner)"; fi;;
+    409) status=5 text="conflict";;
+    400|413|422) status=6 text="the request was refused";;
+    404) text="not found";;
+    429) if [[ -n $DUMP ]]; then text="too many sign-in attempts in five minutes"; else text="busy or over a limit"; fi;;
+    503) text="the inbox cannot do this now";;
+    *) text="unexpected answer";;
+  esac
+  # The body is shown only as re-encoded JSON, and the summary only from short plain words: an answer
+  # from something other than the inbox cannot write escape sequences to the terminal.
+  if ((${#BODY} <= 65536)) && json=$(printf '%s' "$BODY" | jq -ca 'if type == "object" then . else error("") end' 2>/dev/null); then
+    printf '%s\n' "$json"
+    detail=$(printf '%s' "$json" | jq -r --arg job "$JOB" '
+      def word: if type == "string" and test("^[A-Za-z0-9 _.:-]{1,80}$") then . else empty end;
+      if (.duplicate_of | type == "string" and test($job)) then "duplicate of \(.duplicate_of)"
+      else [(.error | word), (.reason | word),
+            (.retry_after | if type == "number" then "retry after \(.) s" else empty end)] | join(": ")
+      end' 2>/dev/null) || detail=''
+  fi
+  printf 'media: HTTP %s: %s%s\n' "$CODE" "$text" "${detail:+ ($detail)}" >&2
+  exit "$status"
+}
+
+# call METHOD PATH [JSON]: on HTTP 200, 201 or 202 with a JSON object, CODE and BODY hold the answer.
+# Anything else ends the program with the exit status for it.
+call() {
+  setup
+  http "$@"
+  if [[ $CODE != 20[012] ]]; then refuse; fi
+  printf '%s' "$BODY" | jq -e 'type == "object"' >/dev/null 2>&1 || unreadable
+}
+
+# Sign the owner in for this one run. The password is read from the terminal, goes to jq and curl on
+# descriptors and is dropped; the cookie stays in SESSION until logout, which every way out passes through.
+login() {
+  local password='' body line
+  trap logout EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  IFS= read -rs -p 'Owner password (not shown): ' password || true
+  printf '\n' >&2
+  ((${#password} >= 12)) || die "the owner password has at least 12 characters; nothing was sent"
+  body=$(jq -cn --rawfile password <(printf '%s' "$password") '{password: $password}') \
+    || die "cannot build the request"
+  password=''
+  DUMP=1
+  http POST /login "$body"
+  body=''
+  if [[ $CODE != 200 ]]; then refuse; fi
+  DUMP=''
+  while [[ -n $HEAD ]]; do
+    line=${HEAD%%$'\n'*}
+    if [[ $HEAD == *$'\n'* ]]; then HEAD=${HEAD#*$'\n'}; else HEAD=''; fi
+    if [[ ${line,,} == set-cookie:* ]]; then
+      line=${line#*:}
+      line=${line#"${line%%[! ]*}"}
+      if [[ $line =~ $COOKIE ]]; then SESSION=${BASH_REMATCH[1]}; fi
+    fi
+  done
+  BODY=''
+  if [[ -z $SESSION ]]; then
+    echo "media: signed in, but the answer held no session cookie this client can use" >&2
+    exit 7
+  fi
+}
+
+# The EXIT trap of an owner run: end the session on the server and keep the exit status of the run.
+logout() {
+  local status=$? code=''
+  trap - EXIT HUP INT TERM
+  if [[ -n $SESSION ]]; then
+    local curl=(curl -q -g -sS --proto =https --connect-timeout 10 --max-time 15 -X POST -o /dev/null
+                -w '%{http_code}')
+    if [[ -n $CA ]]; then curl+=(--cacert "$CA"); fi
+    code=$("${curl[@]}" -H @<(credentials) "$BASE/logout" </dev/null 2>/dev/null) || code=''
+    SESSION=''
+    # 401 is a session the server has already ended.
+    if [[ $code != 204 && $code != 401 ]]; then
+      echo "media: could not sign the owner session out; the server ends it after 30 days" >&2
+    fi
+  fi
+  exit "$status"
+}
+
+show() { printf '%s' "$BODY" | jq -r "$SAFE $1" || unreadable; }
+
+# Set the caller's `script` to the decoder stream.js. The first readable one wins: MEDIA_INBOX_STREAM_JS (no
+# other place is tried when it is set), then, from the real folder of this file, ../lib/media-inbox/stream.js
+# (where install.sh puts it), ./stream.js, and ../inbox/media_inbox/stream.js (a checkout of the repository).
+locate_stream() {
+  local here candidate
+  script=''
+  if [[ -n ${MEDIA_INBOX_STREAM_JS:-} ]]; then
+    [[ -f $MEDIA_INBOX_STREAM_JS && -r $MEDIA_INBOX_STREAM_JS ]] \
+      || die "MEDIA_INBOX_STREAM_JS is set, but $MEDIA_INBOX_STREAM_JS cannot be read; nothing sent"
+    script=$(realpath -- "$MEDIA_INBOX_STREAM_JS") || die "cannot resolve MEDIA_INBOX_STREAM_JS"
+  else
+    here=$(realpath -- "${BASH_SOURCE[0]}") || die "cannot locate the client"
+    here=${here%/*}
+    for candidate in "$here/../lib/media-inbox/stream.js" "$here/stream.js" "$here/../inbox/media_inbox/stream.js"; do
+      if [[ -f $candidate && -r $candidate ]]; then script=$candidate; break; fi
+    done
+    [[ -n $script ]] \
+      || die "local check needs stream.js: run install.sh, or set MEDIA_INBOX_STREAM_JS; nothing sent"
+  fi
+  command -v node >/dev/null || die "local check needs Node.js; nothing sent"
+}
+
+cmd_mimport() {
+  local script digest ref
+  local +x line=''
+  (($# <= 1)) || bad "mimport takes one quoted link or stdin"
+  locate_stream
+  if [[ ${1:--} != - ]]; then
+    line=$1
+  elif [[ -t 0 ]]; then
+    IFS= read -rs -p 'Stremio video download link (hidden): ' line || true
+    printf '\n' >&2
+  else
+    IFS= read -r -d '' -n 8194 line && bad "invalid or oversized input"
+    line=${line%$'\n'}
+    line=${line%$'\r'}
+  fi
+  digest=$(printf '%s' "$line" | node -e '
+    require(process.argv[1]);
+    streamFilenameDigest(require("node:fs").readFileSync(0,"utf8")).then(console.log);
+  ' "$script" 2>/dev/null) || die "local matching failed"
+  [[ $digest =~ ^[0-9a-f]{64}$ ]] || die "use Copy video download link in Stremio; nothing sent"
+  call POST /torbox/matches
+  ref=$(printf '%s' "$BODY" | jq -ers --rawfile hash <(printf '%s' "$digest") '
+    def id: type == "number" and . >= 0 and . <= 9007199254740991 and . == floor;
+    select(length == 1) | .[0].files | arrays | map(select(.digest == $hash))
+    | select(length == 1) | .[0] | select((.item | id) and (.file | id))
+    | "torbox:\(.item)/\(.file)"' 2>/dev/null) ||
+    die "no unique filename in the latest 50 TorBox items; check the file in Media Inbox"
+  [[ $ref =~ ^torbox:[0-9]+/[0-9]+$ ]] || unreadable
+  cmd_add "$ref"
+}
+
+stream_hint() {
+  local script hint
+  local +x line=''
+  locate_stream
+  if [[ -t 0 ]]; then
+    IFS= read -rs -p 'Stream link (not shown): ' line || true
+    printf '\n' >&2
+    hint=$(printf '%s' "$line" | node "$script" 2>/dev/null) || die "local check failed; nothing sent"
+  else
+    hint=$(node "$script" 2>/dev/null) || die "local check failed; nothing sent"
+  fi
+  if [[ -n $hint ]]; then printf '%s\n' "$hint"; fi
+  printf '%s\n' 'Nothing sent. Check the file in TorBox. An index is not a file ID.' \
+    'To confirm, run media-add torbox:ITEM/FILE using both numeric IDs.'
+}
+
+cmd_add() {
+  if [[ ${1:-} == --stream ]]; then
+    [[ $# == 2 && $2 == - ]] || bad "use --stream - alone and paste on stdin"
+    stream_hint
+    return
+  fi
+  local category=auto title='' profile='' url extra=''
+  while (($#)); do
+    case $1 in
+      -c|--category) (($# > 1)) || bad "$1 needs a value"; category=$2; shift 2;;
+      -t|--title) (($# > 1)) || bad "$1 needs a value"; title=$2; shift 2;;
+      -a|--auth-profile) (($# > 1)) || bad "$1 needs a value"; profile=$2; shift 2;;
+      --) shift; break;;
+      -?*) bad "unknown option for add";;
+      *) break;;
+    esac
+  done
+  (($# == 1)) || bad "add takes one URL, torbox:ITEM[/FILE] or -"
+  case $category in movie|series|anime|documentary|video|auto) ;; *) bad "unknown category";; esac
+  url=$1
+  if [[ $url == - ]]; then
+    url=''
+    if [[ -t 0 ]]; then
+      IFS= read -rs -p 'URL (not shown): ' url || true
+      printf '\n' >&2
+    else
+      IFS= read -r url || true
+      IFS= read -r extra || true
+    fi
+    url=${url%$'\r'}
+    [[ -z $extra ]] || bad "stdin holds more than one line; one URL per call"
+  fi
+  [[ -n $url ]] || bad "empty URL"
+  [[ $url != *[[:space:][:cntrl:]]* ]] || bad "the URL holds a space or a control character"
+  local +x route=${url%%\#*} decoded='' byte
+  route=${route%%\?*}
+  # Decode one pass for the route check only. Never reinterpret the pasted URL as a printf format.
+  while [[ $route == *%* ]]; do
+    decoded+=${route%%\%*}
+    route=${route#*%}
+    [[ ${route:0:2} =~ ^[[:xdigit:]]{2}$ && ${route:0:2} != 00 ]] || bad "invalid path escape"
+    printf -v byte '%b' "\\x${route:0:2}"
+    decoded+=$byte
+    route=${route:2}
+  done
+  route=$decoded$route
+  if [[ ${route,,} =~ ^https?://([^/]*\.)?(elfhosted\.com|stremio\.com|strem\.fun)\.?(:|/|$) ||
+        ${route,,} =~ /(playback|resolve|stream|streams|play|stremio|requestdl)(/|$) ]]; then
+    bad "stream link; use media-add --stream - instead"
+  fi
+  local body
+  body=$(jq -cn --arg category "$category" --rawfile url <(printf '%s' "$url") \
+      --rawfile title <(printf '%s' "$title") --rawfile profile <(printf '%s' "$profile") '
+    {url: $url, category: $category} + (if $title != "" then {title: $title} else {} end)
+    + (if $profile != "" then {auth_profile: $profile} else {} end)') || die "cannot build the request"
+  call POST /jobs "$body"
+  show '"\(.state | safe) \(.id | safe)"'
+}
+
+cmd_status() {
+  (($# == 0)) || bad "status takes no argument"
+  call GET /status
+  show '"jobs: " + (if (.counts | length) == 0 then "none"
+                    else (.counts | to_entries | sort_by(.key) | map("\(.key | safe) \(.value)") | join(", ")) end),
+        (.imports | '"$HOLD"'),
+        (.limits | if . == null then "limits: not configured" else '"$LIMITS"' end),
+        "admission: queue \(.max_queue), \(.submissions_per_hour) submissions an hour"'
+}
+
+cmd_list() {
+  local state='' limit='' rows
+  while (($#)); do
+    case $1 in
+      --state) (($# > 1)) || bad "$1 needs a value"; state=$2; shift 2;;
+      -n|--limit) (($# > 1)) || bad "$1 needs a value"; limit=$2; shift 2;;
+      -?*) bad "unknown option for list";;
+      *) [[ -z $state ]] || bad "list takes one state"; state=$1; shift;;
+    esac
+  done
+  [[ -z $state || $state =~ ^[a-z]+(-[a-z]+)*$ ]] || bad "not a state name"
+  [[ -z $limit ]] || number "$limit" 1 100 || bad "the limit is 1 to 100"
+  call GET "/jobs?${state:+state=$state&}limit=${limit:-50}"
+  rows=$(show '.jobs[] | [.id, .state, (.category_hint // "-"), (.provider // "-"),
+      (if (.expected_size // 0) > 0 then "\((.bytes_done // 0) * 100 / .expected_size | floor)%" else "-" end),
+      (.review_reason // .last_error_code // "-")] | map(safe) | join("\t")')
+  if [[ -z $rows ]]; then return; fi
+  if command -v column >/dev/null; then printf '%s\n' "$rows" | column -t -s $'\t'; else printf '%s\n' "$rows"; fi
+}
+
+cmd_show() {
+  (($# == 1)) || bad "show takes one job id"
+  job "$1"
+  call GET "/jobs/$1"
+  printf '%s' "$BODY" | jq -a . || unreadable
+}
+
+cmd_control() {
+  local action=$1 keep=''
+  shift
+  while (($#)); do
+    case $1 in
+      -k|--keep) [[ $action == cancel ]] || bad "only cancel takes $1"; keep='?keep=1'; shift;;
+      -?*) bad "unknown option for $action";;
+      *) break;;
+    esac
+  done
+  (($# == 1)) || bad "$action takes one job id"
+  job "$1"
+  call POST "/jobs/$1/$action$keep"
+  show '"\(.id | safe): \(.control | safe) requested"'
+}
+
+cmd_fix() {
+  local id title='' year='' season='' episode='' kind='' confirm='' body
+  (($#)) || bad "fix takes a job id"
+  id=$1
+  shift
+  job "$id"
+  while (($#)); do
+    case $1 in
+      --confirm) confirm=1; shift; continue;;
+      -i|--tmdb|--id) die "the API takes no metadata id: give the title (-n TITLE)";;
+      --movie|--series|--title|-n|-y|--year|-s|--season|-e|--episode|-T|--type) ;;
+      *) bad "unknown option for fix";;
+    esac
+    (($# > 1)) || bad "$1 needs a value"
+    case $1 in
+      --movie) kind=movie title=$2;;
+      --series) kind=series title=$2;;
+      --title|-n) title=$2;;
+      -T|--type) kind=$2;;
+      -y|--year) year=$2;;
+      -s|--season) season=$2;;
+      -e|--episode) episode=$2;;
+    esac
+    shift 2
+  done
+  if [[ -n $confirm ]]; then
+    [[ -z $title$year$season$episode$kind ]] || bad "--confirm stands alone"
+    body='{"confirm":true}'
+  else
+    case $kind in ''|movie|series|anime|documentary|video) ;; *) bad "unknown type";; esac
+    [[ -n $title ]] || bad "fix needs --confirm or a title"
+    [[ -z $year ]] || number "$year" 1800 2099 || bad "the year is 1800 to 2099"
+    [[ -z $season ]] || number "$season" 1 99 || bad "the season is 1 to 99"
+    [[ -z $episode ]] || number "$episode" 1 999 || bad "the episode is 1 to 999"
+    [[ -n $season || -z $episode ]] && [[ -z $season || -n $episode ]] || bad "season and episode go together"
+    [[ -z $season || -z $year ]] || bad "give a year or a season and episode, not both"
+    [[ $kind != movie || -z $season ]] || bad "a movie has no season"
+    [[ $kind != series || -n $season ]] || bad "a series needs a season and an episode"
+    body=$(jq -cn --rawfile title <(printf '%s' "$title") --argjson year "${year:-null}" \
+        --argjson season "${season:-null}" --argjson episode "${episode:-null}" '
+      {title: $title, year: $year, season: $season, episode: $episode} | with_entries(select(.value != null))') \
+      || die "cannot build the request"
+  fi
+  call POST "/jobs/$id/fix" "$body"
+  show '"\(.id | safe): \(.state | safe)"'
+}
+
+cmd_release() {
+  (($# == 1)) || bad "release takes one job id"
+  job "$1"
+  call POST "/jobs/$1/release"
+  show '"\(.id | safe): \(.state | safe)"'
+}
+
+cmd_limits() {
+  local concurrent='' mbps='' current
+  while (($#)); do
+    case $1 in
+      -j|--concurrent) (($# > 1)) || bad "$1 needs a value"; concurrent=$2; shift 2;;
+      -m|--mbps) (($# > 1)) || bad "$1 needs a value"; mbps=$2; shift 2;;
+      *) bad "unknown argument for limits";;
+    esac
+  done
+  [[ -z $concurrent ]] || number "$concurrent" 1 10 || bad "transfers at once: 1 to 10"
+  [[ -z $mbps ]] || number "$mbps" 0 10000 || bad "Mbit/s: 0 to 10000 (0 = unlimited)"
+  if [[ -z $concurrent || -z $mbps ]]; then
+    # The API takes both values at once, so the one not given is read from the saved limits first.
+    call GET /status
+    if [[ -z $concurrent$mbps ]]; then
+      show '.limits | if . == null then "limits: not configured" else '"$LIMITS"' end'
+      return
+    fi
+    current=$(printf '%s' "$BODY" | jq -r '.limits | [.max_concurrent, .max_download_mbps]
+      | if all(type == "number" and . == floor) then join(" ") else error("") end' 2>/dev/null) || unreadable
+    concurrent=${concurrent:-${current% *}} mbps=${mbps:-${current#* }}
+  fi
+  call PUT /settings/limits "{\"max_concurrent\":$concurrent,\"max_download_mbps\":$mbps}"
+  show "$LIMITS"
+}
+
+cmd_imports() {
+  local action=${1:-} migration=''
+  shift || true
+  case $action in
+    pause)
+      while (($#)); do
+        case $1 in --migration) migration=1; shift;; *) bad "unknown argument for imports pause";; esac
+      done
+      if [[ -n $migration ]]; then call POST /imports/pause '{"migration":true}'; else call POST /imports/pause; fi
+      show "$HOLD"
+      if [[ $CODE == 202 ]]; then
+        echo "media: a placement is still running; repeat until no active job is shown" >&2
+      fi;;
+    resume)
+      (($# == 0)) || bad "imports resume takes no argument"
+      call POST /imports/resume
+      show "$HOLD";;
+    status)
+      (($# == 0)) || bad "imports status takes no argument"
+      call GET /status
+      show ".imports | $HOLD";;
+    *) bad "imports takes pause, resume or status";;
+  esac
+}
+
+command=${0##*/}
+case $command in
+  media-?*) command=${command#media-};;
+  mimport) ;;
+  *) command='';;
+esac
+if [[ ${1:-} == --owner ]]; then
+  AUTH=owner
+  shift
+fi
+if [[ -z $command ]]; then
+  if (($# == 0)); then usage >&2; exit 2; fi
+  command=$1
+  shift
+fi
+for argument; do
+  case $argument in --) break;; -h|--help) usage; exit 0;; esac
+done
+split "$@"
+set -- "${ARGS[@]}"
+case $command in
+  help|-h|--help) usage;;
+  add) cmd_add "$@";;
+  mimport) cmd_mimport "$@";;
+  status) cmd_status "$@";;
+  list) cmd_list "$@";;
+  show) cmd_show "$@";;
+  pause|resume|retry|cancel) cmd_control "$command" "$@";;
+  fix) cmd_fix "$@";;
+  release) cmd_release "$@";;
+  limits) cmd_limits "$@";;
+  imports) cmd_imports "$@";;
+  *) bad "unknown command";;
+esac

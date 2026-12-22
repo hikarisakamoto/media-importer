@@ -1,0 +1,108 @@
+# Example: the inbox and the engine on one host. Read README.md beside this file first: it lists what you
+# must provide (a TLS gateway, the egress-proof writer, folders and secrets) and what does not work yet.
+#
+# - The engine is reachable only from the inbox, on an internal network; neither service publishes a port.
+# - Every bind fails if its source is missing (create_host_path: false), instead of creating an empty folder.
+# - Secrets are files, never environment variables.
+# - Both containers run as the same unprivileged user, drop every capability and cannot gain privileges.
+#
+# Images are built from this repository. Once images are published, replace each `build:` with an
+# `image:` pinned by digest (name@sha256:...).
+
+name: media-importer
+
+x-hardening: &hardening
+  user: "${MEDIA_UID:-1500}:${MEDIA_GID:-1500}"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 30s
+
+services:
+  engine:
+    <<: *hardening
+    build:
+      context: ../../engine
+    ulimits:
+      core: 0
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777      # the effective configuration, with the RPC secret, is written here at start
+    secrets: [aria2_rpc_secret]
+    volumes:
+      - { type: bind, source: ../../engine/aria2.conf, target: /config/aria2.conf, read_only: true, bind: { create_host_path: false } }
+      - { type: bind, source: "${EGRESS_PROOFS:-/run/media-egress}", target: /run/media-egress, read_only: true, bind: { create_host_path: false } }
+      # The engine sees <MEDIA_ROOT>/downloads/incoming/<job id> as /downloads/<job id>.
+      - { type: bind, source: "${MEDIA_ROOT:?set MEDIA_ROOT}/downloads/incoming", target: /downloads, bind: { create_host_path: false } }
+    mem_limit: 256m
+    pids_limit: 64
+    networks:
+      relay: { ipv4_address: 10.90.1.2, aliases: [engine-rpc] }
+      egress: {}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/aria2-health"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  inbox:
+    <<: *hardening
+    build:
+      context: ../../inbox
+    command: ["--serve"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    env_file: [inbox.env]            # copy inbox.env.example and edit it
+    environment:
+      LIBRARY_ID: "${LIBRARY_ID:?set LIBRARY_ID}"
+      # These three must match the addresses below.
+      INBOX_GATEWAY: 10.90.0.2       # the TLS gateway, the only peer allowed to reach the inbox
+      RELAY_BIND: 10.90.1.3          # the inbox's address on the relay network
+      RELAY_PEER: 10.90.1.2          # the engine, the relay's only allowed client
+    secrets: [aria2_rpc_secret, providers, inbox_secret_key, inbox_link_key]
+    volumes:
+      # Downloads and library under one mount, so a finished file is placed by a link, not a copy.
+      - { type: bind, source: "${MEDIA_ROOT:?set MEDIA_ROOT}", target: /data, bind: { create_host_path: false } }
+      - { type: bind, source: "${INBOX_STATE:?set INBOX_STATE}", target: /state, bind: { create_host_path: false } }
+      - { type: bind, source: "${EGRESS_PROOFS:-/run/media-egress}", target: /run/media-egress, read_only: true, bind: { create_host_path: false } }
+    mem_limit: 512m                  # ffprobe runs inside this container
+    pids_limit: 128
+    networks:
+      front: { ipv4_address: 10.90.0.3 }
+      relay: { ipv4_address: 10.90.1.3 }
+      egress: {}
+    depends_on: [engine]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/livez', timeout=4).status==200 else 1)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+networks:
+  front:
+    # The TLS gateway joins this network as 10.90.0.2. Nothing else should.
+    internal: true
+    ipam:
+      config: [{ subnet: 10.90.0.0/28 }]
+  relay:
+    # JSON-RPC from the inbox to the engine, and relay downloads from the engine to the inbox.
+    internal: true
+    ipam:
+      config: [{ subnet: 10.90.1.0/28 }]
+  egress:
+    # The only network with a route out. The host's egress filter must cover both containers.
+    {}
+
+secrets:
+  aria2_rpc_secret:
+    file: ./secrets/aria2_rpc_secret
+  providers:
+    file: ./secrets/providers.toml
+  inbox_secret_key:
+    file: ./secrets/inbox_secret_key
+  inbox_link_key:
+    file: ./secrets/inbox_link_key

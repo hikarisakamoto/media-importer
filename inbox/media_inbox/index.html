@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Media inbox</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/inbox.css">
+<script defer src="/stream.js"></script>
+<script defer src="/inbox.js"></script>
+<main>
+  <span hidden id="preview"><!-- preview --></span>
+  <header><h1>Media inbox</h1><button id="logout" hidden>Sign out</button></header>
+  <p id="notice" role="status"></p>
+  <form id="login" hidden autocomplete="off">
+    <h2>Sign in</h2>
+    <label>Access<select id="access"><option value="password">Owner password</option>
+      <option value="token">Device token</option><option value="setup">First setup · create owner</option></select></label>
+    <label>Password or token<input type="password" id="secret" autocomplete="off" required maxlength="1024"></label>
+    <button class="primary">Continue</button>
+  </form>
+  <div id="home" hidden>
+    <nav><button data-tab="queue">Queue</button><button data-tab="add">Add</button>
+      <button data-tab="settings">Settings</button></nav>
+    <p id="alert"></p>
+    <section id="queue">
+      <header><h2>Transfers</h2><button id="refresh">Refresh</button></header>
+      <label>Show<select id="filter"><option value="">Latest 100</option><option>review</option>
+        <option>quarantine</option><option>pending-selection</option><option>failed</option>
+        <option>downloading</option><option>imported</option></select></label>
+      <div id="jobs"></div>
+    </section>
+    <section id="add" hidden>
+      <div>
+        <h2>New download</h2>
+        <label>Source<select id="kind"><option value="direct">Stremio or direct HTTPS link</option>
+          <option value="torrent">TorBox torrent</option><option value="webdl">TorBox web download</option>
+          <option value="stream">Check stream text locally</option></select></label>
+        <label id="link">Paste here<textarea id="paste" autocomplete="off" spellcheck="false" autocapitalize="off"></textarea></label>
+        <p id="hint" hidden></p>
+        <div id="matches"></div>
+      </div>
+      <form id="submit" autocomplete="off">
+        <div id="ids" hidden><label>Item ID<input id="item" inputmode="numeric"></label>
+          <label>File ID (required for streams)<input id="file" inputmode="numeric"></label></div>
+        <label>Category<select id="category"><option>auto</option><option>movie</option><option>series</option>
+          <option>anime</option><option>documentary</option><option>video</option></select></label>
+        <button class="primary" id="send">Download</button>
+      </form>
+    </section>
+    <section id="settings" hidden>
+      <p id="account"></p><p id="current"></p>
+      <div id="owner" hidden>
+        <button id="watch">Review Watch Later</button>
+        <form id="limits"><h2>Download limits</h2>
+          <label>Simultaneous jobs<input id="concurrent" type="number" min="1" max="10" required></label>
+          <label>Mbps · 0 for unlimited<input id="speed" type="number" min="0" max="10000" required></label>
+          <button>Save limits</button></form>
+        <button id="imports"></button>
+        <form id="issue" autocomplete="off"><h2>Devices</h2>
+          <label>Device name<input id="name" required pattern="[a-z0-9][a-z0-9_\-]{0,62}"></label>
+          <button>Issue token</button></form>
+        <div id="devices"></div>
+      </div>
+    </section>
+  </div>
+  <dialog id="modal"><button id="close">Close</button><div id="detail"></div></dialog>
+</main>
+</html>

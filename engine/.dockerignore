@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!entrypoint.sh
+!aria2-health
+!aria2.conf
+!expected-size-etag-guard.patch
+!COPYING

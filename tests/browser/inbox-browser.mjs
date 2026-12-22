@@ -1,0 +1,407 @@
+// Chromium phone fixture: pipe only, isolated profile, all page traffic intercepted.
+// Run from the repository root: node tests/browser/inbox-browser.mjs
+// The browser is CHROMIUM_BIN when set (a path, or a name looked up on PATH), otherwise the first of
+// chromium, chromium-browser, google-chrome-stable and google-chrome found on PATH.
+import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
+import {spawn} from "node:child_process";
+import {once} from "node:events";
+import {accessSync, constants, statSync} from "node:fs";
+import {mkdtemp, readFile, rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {delimiter, isAbsolute, join} from "node:path";
+
+function executable(path) {
+  try { accessSync(path, constants.X_OK); return statSync(path).isFile(); } catch { return false; }
+}
+function findBrowser() {
+  const wanted = process.env.CHROMIUM_BIN;
+  const names = wanted ? [wanted] : ["chromium", "chromium-browser", "google-chrome-stable", "google-chrome"];
+  for (const name of names) {
+    if (name.includes("/")) {
+      if (executable(name)) return name;
+      continue;
+    }
+    for (const folder of (process.env.PATH ?? "").split(delimiter).filter(isAbsolute)) {
+      if (executable(join(folder, name))) return join(folder, name);
+    }
+  }
+  throw new Error(wanted ? `CHROMIUM_BIN=${wanted} is not an executable file`
+    : `no Chromium found: install chromium or set CHROMIUM_BIN to its path (tried ${names.join(", ")})`);
+}
+
+const binary = findBrowser();
+const profile = await mkdtemp(join(tmpdir(), "inbox-browser-"));
+const browser = spawn(binary, ["--headless", "--no-first-run", "--disable-background-networking",
+  "--disable-sync", "--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND",
+  `--user-data-dir=${profile}`, "--remote-debugging-pipe", "about:blank"],
+  {stdio:["ignore","ignore","ignore","pipe","pipe"]});
+let serial = 0, pending = "", sessionId;
+const calls = new Map(), requests = [], errors = [];
+let jobStatus = 201;
+function send(method, params = {}) {
+  const id = ++serial;
+  return new Promise((resolve, reject) => {
+    calls.set(id, {resolve, reject});
+    browser.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + "\0");
+  });
+}
+browser.stdio[4].setEncoding("utf8").on("data", chunk => {
+  pending += chunk;
+  const lines = pending.split("\0");
+  pending = lines.pop();
+  for (const line of lines) {
+    const msg = JSON.parse(line);
+    if (msg.id) {
+      const call = calls.get(msg.id);
+      calls.delete(msg.id);
+      if (msg.error) call.reject(new Error(msg.error.message)); else call.resolve(msg.result);
+    } else if (msg.method === "Fetch.requestPaused") {
+      fixture(msg.params).catch(error => errors.push(error.message));
+    } else if (msg.method === "Runtime.exceptionThrown") errors.push(msg.params.exceptionDetails.text);
+  }
+});
+const origin = "https://inbox.invalid";
+const hostile = "<img src=x onerror=alert(1)>";
+let name, limits = {max_concurrent:2, max_download_mbps:0};
+// Watch Later files: playback unknown, active, falsy but not false, then two that may be removed.
+const lure = `Films/"&amp;'</article><button>Remove file</button><script>document.title="x"</script>.mkv`;
+let watch = [
+  {relative:"Movies/North Wind (2012)/North Wind (2012).mkv", job_id:"W1", source:"s-unknown", active:null, played:null},
+  {relative:`Movies/${hostile}/Playing (2020).mkv`, job_id:"W2", source:"s-active", active:true, played:false},
+  {relative:"Movies/Zero (2001)/Zero (2001).mkv", job_id:"W3", source:"s-zero", active:0, played:false},
+  {relative:"Movies/Quiet Harbor (2019)/Quiet Harbor (2019).mkv", job_id:"W4", source:"s-idle", active:false, played:true},
+  {relative:lure, job_id:"W5", source:"s-lure", active:false, played:false}];
+const selections = new Map();
+const lanternDigest = createHash("sha256").update("Lantern S03E04.mkv").digest("hex");
+const singleDigest = createHash("sha256").update("Single S03E04.mkv").digest("hex");
+// Rows the bodiless match lookup returns, set per check: one exact name, or the same name twice.
+let matchFiles = [];
+async function fixture({requestId, request}) {
+  const url = new URL(request.url);
+  assert.equal(url.origin, origin);
+  const path = url.pathname;
+  requests.push(request);
+  let responseCode = 200, body, type = "application/json";
+  if (["/", "/share", "/inbox.js", "/stream.js", "/inbox.css", "/manifest.webmanifest", "/icon.svg"].includes(path)) {
+    const file = path === "/" || path === "/share" ? "index.html" : path.slice(1);
+    type = file.endsWith("html") ? "text/html" : file.endsWith("js") ? "text/javascript" :
+      file.endsWith("svg") ? "image/svg+xml" : file.endsWith("webmanifest") ? "application/manifest+json" : "text/css";
+    body = await readFile(new URL("../../inbox/media_inbox/"+file, import.meta.url));
+    if (path === "/share") body = Buffer.from(body.toString().replace("<!-- preview -->",
+      "https://files.example.org/movie.mp4?k=CANARY-share"));
+  } else {
+    let data = {};
+    switch (path) {
+      case "/favicon.ico": responseCode = 404; break;
+      case "/api/v1/session": if (!name) responseCode = 401; else data = {name, catalogue:name==="owner", match:true}; break;
+      case "/api/v1/torbox/catalogue":
+        if (name !== "owner" || request.method !== "POST" || request.hasPostData) errors.push("unsafe lookup");
+        data = {limited:true, files:[{item:1,file:5,size:30,digest:singleDigest},
+          {item:2,file:0,size:40,digest:lanternDigest}, {item:3,file:7,size:50,digest:lanternDigest}]};
+        break;
+      case "/api/v1/torbox/matches":
+        if (!name || request.method !== "POST" || request.hasPostData) errors.push("unsafe match lookup");
+        data = {limited:true, files:matchFiles};
+        break;
+      case "/api/v1/setup": responseCode = 201; break;
+      case "/api/v1/login": name = JSON.parse(request.postData).token ? "phone" : "owner"; break;
+      case "/api/v1/logout": name = undefined; responseCode = 204; break;
+      case "/api/v1/jobs":
+        if (request.method === "POST") {
+          responseCode = jobStatus;
+          if (jobStatus === 409) data = {duplicate_of:"A"};
+        }
+        else if (!name) responseCode = 401;
+        else data = {jobs:[{id:"A", state:"review", provider:"direct", review_reason:"title"},
+          {id:"C", state:"review", provider:"direct", review_reason:"no-video"},
+          {id:"B", state:"downloading", expected_size:1000, bytes_done:510, provider:"direct"}]};
+        break;
+      case "/api/v1/jobs/A/inspect": data = {items:[{name:hostile, role:"video", size:500}]}; break;
+      case "/api/v1/jobs/C/inspect": data = {items:[{name:"media.unknown", role:"unknown", size:500, confirm:"discard"}]}; break;
+      case "/api/v1/jobs/B/pause": responseCode = 202; break;
+      case "/api/v1/healthz": responseCode = 503; data = {ready:false, reasons:["egress"]}; break;
+      case "/api/v1/status": data = {imports:{paused:false}, limits}; break;
+      case "/api/v1/settings/limits": limits = JSON.parse(request.postData); break;
+      case "/api/v1/devices": data = request.method === "GET" ? {devices:[]} : {token:"CANARY-issued"}; break;
+      case "/api/v1/cleanup/items":
+        if (name !== "owner") { errors.push("cleanup list asked without the owner"); responseCode = 403; }
+        else if (request.method !== "POST" || request.hasPostData) { errors.push("cleanup list: not a bare POST"); responseCode = 400; }
+        else data = {items:watch};
+        break;
+      case "/api/v1/cleanup/select": {
+        const asked = JSON.parse(request.postData);
+        const item = watch.find(entry => entry.job_id === asked.job_id && entry.source === asked.source);
+        if (name !== "owner" || !item || item.active !== false) responseCode = 409;
+        else {
+          data = {relative:item.relative, confirm:`confirm-${selections.size + 1}-${item.job_id}`};
+          selections.set(data.confirm, item);
+        }
+        break;
+      }
+      case "/api/v1/cleanup/confirm": {
+        const item = selections.get(JSON.parse(request.postData).confirm);
+        if (name !== "owner" || !watch.includes(item)) responseCode = 409;
+        else { watch = watch.filter(entry => entry !== item); data = {removed:true}; }
+        break;
+      }
+      default: errors.push(path); responseCode = 404;
+    }
+    body = Buffer.from(responseCode === 204 ? "" : JSON.stringify(data));
+  }
+  await send("Fetch.fulfillRequest", {requestId, responseCode, body:body.toString("base64"),
+    responseHeaders:[{name:"Content-Type",value:type+"; charset=utf-8"},
+      {name:"Cache-Control",value:"no-store"},
+      {name:"Content-Security-Policy",value:"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'"}]});
+}
+async function js(expression) {
+  const result = await send("Runtime.evaluate", {expression, returnByValue:true, awaitPromise:true});
+  assert.ok(!result.exceptionDetails, expression);
+  return result.result.value;
+}
+async function until(condition) {
+  const deadline = Date.now()+4000;
+  while (!await js(condition)) {
+    if (Date.now() >= deadline)
+      assert.fail(`${condition}: ${errors}; ${await js(`[$("notice")?.textContent,$("modal")?.open,$("detail")?.childElementCount]`)}`);
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+}
+const timer = setTimeout(() => browser.kill(), 25000);
+try {
+  const {targetId} = await send("Target.createTarget", {url:"about:blank"});
+  ({sessionId} = await send("Target.attachToTarget", {targetId, flatten:true}));
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", {width:360,height:740,deviceScaleFactor:2,mobile:true});
+  await send("Fetch.enable");
+  await send("Page.navigate", {url:origin+"/"});
+  await until(`document.querySelector("#login")?.hidden === false`);
+  await js(`$("access").value="setup"; $("secret").value="CANARY-password"; $("login").requestSubmit()`);
+  await until(`$("notice").textContent.startsWith("Owner created")`);
+  await js(`$("secret").value="CANARY-password"; $("login").requestSubmit()`);
+  await until(`$("alert").textContent.includes("egress")`);
+  assert.equal(await js(`document.querySelector("progress").value`), 510);
+  await js(`document.querySelector("#jobs button").click()`);
+  await until(`$("modal").open`);
+  assert.equal(await js(`$("detail").textContent.includes(${JSON.stringify(hostile)}) && !document.querySelector("img")`), true);
+  await js(`$("close").click(); [...document.querySelectorAll("#jobs button")].filter(b => b.textContent === "Inspect")[1].click()`);
+  await until(`$("modal").open && $("detail").textContent.includes(".mp4")`);
+  assert.equal(await js(`!$("detail").querySelector("form") && $("detail").textContent.includes("Delete staged file")`), true);
+  await js(`$("close").click(); document.querySelector("[data-tab=add]").click()`);
+  const {vectors} = JSON.parse(await readFile(new URL("../vectors/stream_vectors.json", import.meta.url)));
+  const history = await send("Page.getNavigationHistory");
+  const baseline = requests.length;
+  for (const {id, input, expect, forbidden} of vectors) {
+    const hint = await js(`streamHint(${JSON.stringify(input)})`);
+    assert.equal(Boolean(hint), expect.selection === "hints", id);
+    // The presence-only Python report hides even numbers. The local UI shows numeric hints.
+    for (const value of forbidden) {
+      if (hint.includes(value)) assert.ok(["item 424242", "index 5 size 987654321"].includes(hint), id);
+    }
+  }
+  assert.equal(requests.length, baseline);
+  await js(`$("paste").value="https://example.org/%70layback/CANARY-stream"; $("send").click()`);
+  await until(`$("notice").textContent.includes("direct HTTPS")`);
+  for (const text of ["CANARY-stream", vectors[1].input, vectors[0].input]) {
+    const before = requests.length;
+    await js(`$("kind").value="stream"; source(); $("paste").value=${JSON.stringify(text)}; $("send").click()`);
+    await until(`$("notice").textContent.includes("Nothing sent")`);
+    assert.equal(requests.length, before);
+    assert.equal(await js(`$("paste").value + $("item").value + $("file").value`), "");
+    assert.equal(await js(`$("hint").textContent.includes("No reliable")`), text !== vectors[0].input);
+    assert.equal(await js(`localStorage.length + sessionStorage.length + document.cookie.length`), 0);
+    assert.equal(await js(`$("paste").form === null`), true);
+  }
+  assert.deepEqual((await send("Page.getNavigationHistory")).entries.map(e => e.url), history.entries.map(e => e.url));
+  await js(`$("item").value="42"; $("send").click()`);
+  await until(`$("notice").textContent.includes("numeric")`);
+  for (const [status, message] of [[409,"Already queued"],[422,"Unsupported input"],[201,"Queued."]]) {
+    jobStatus = status;
+    await js(`$("file").value="7"; $("send").click()`);
+    await until(`$("notice").textContent.includes(${JSON.stringify(message)})`);
+    const post = requests.findLast(r => r.method==="POST" && r.url.endsWith("/jobs"));
+    assert.deepEqual(JSON.parse(post.postData), {category:"auto",source:{type:"torbox",kind:"torrent",item:42,file:7}});
+  }
+  assert.ok(requests.every(r => !JSON.stringify(r).includes("SYNTHETIC")));
+  await js(`document.querySelector("[data-tab=add]").click()`);
+  const wrapper = vectors.find(v => v.input?.includes("/elfmagic/Lantern")).input;
+  await js(`$("kind").value="stream"; source(); $("paste").value=${JSON.stringify(wrapper.replace("Lantern","Elsewhere"))}; $("send").click()`);
+  await until(`$("matches").querySelector("button") !== null`);
+  await js(`$("matches").querySelector("button").click()`);
+  await until(`$("matches").textContent.includes("No exact")`);
+  assert.equal(await js(`$("matches").querySelectorAll("button").length`), 0);
+  await js(`source(); $("paste").value=${JSON.stringify(wrapper.replace("Lantern","Single"))}; $("send").click()`);
+  await until(`$("matches").querySelector("button") !== null`);
+  await js(`$("matches").querySelector("button").click()`);
+  await until(`$("matches").textContent.includes("Use item 1")`);
+  assert.equal(await js(`$("item").value+$("file").value`), "");
+  const start = requests.length;
+  await js(`$("kind").value="stream"; source(); $("paste").value=${JSON.stringify(wrapper)}; $("send").click()`);
+  await until(`$("matches").querySelector("button") !== null`);
+  assert.equal(requests.length, start);
+  await js(`$("matches").querySelector("button").click()`);
+  await until(`$("matches").querySelectorAll("button").length===2`);
+  assert.equal(await js(`$("item").value+$("file").value`), "");
+  await js(`$("matches").querySelector("button").click()`);
+  assert.equal(await js(`$("item").value+":"+ $("file").value`), "2:0");
+  assert.equal(requests.length, start+1);
+  await js(`$("send").click()`);
+  await until(`$("notice").textContent === "Queued."`);
+  assert.deepEqual(JSON.parse(requests[start+1].postData).source,{type:"torbox",kind:"torrent",item:2,file:0});
+  assert.ok(requests.every(r => !JSON.stringify(r).includes("Lantern")));
+  await js(`document.querySelector("[data-tab=add]").click()`);
+  await js(`$("kind").value="direct"; source(); $("paste").value="https://files.invalid/CANARY";
+            $("category").value="movie"; $("submit").requestSubmit()`);
+  await until(`$("notice").textContent === "Queued."`);
+  assert.equal(JSON.parse(requests.findLast(r => r.url.endsWith("/jobs") && r.method==="POST").postData).category, "movie");
+  // A hosted wrapper pasted under the default Direct source: one click asks for matches with an empty POST and
+  // compares digests on the device. One exact row queues its numeric pair at once; two rows queue nothing.
+  const matched = () => requests.filter(r => r.url === `${origin}/api/v1/torbox/matches`);
+  const jobPosts = () => requests.filter(r => r.url === `${origin}/api/v1/jobs` && r.method === "POST");
+  const waitFor = async (check, label) => {
+    const deadline = Date.now()+4000;
+    while (!check()) {
+      if (Date.now() >= deadline) assert.fail(`${label}: ${errors}; ${await js(`$("notice").textContent`)}`);
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+  };
+  const unique = [{item:1,file:5,size:30,digest:singleDigest}, {item:2,file:0,size:40,digest:lanternDigest}];
+  const duplicate = [...unique, {item:3,file:7,size:50,digest:lanternDigest}];
+  const hosted = async who => {
+    for (const [files, queues] of [[unique, true], [duplicate, false], [[], false]]) {
+      const label = `${who} ${queues ? "unique" : "duplicate"}`;
+      matchFiles = files;
+      jobStatus = 201;
+      await js(`document.querySelector("[data-tab=add]").click()`);
+      assert.equal(await js(`$("kind").value`), "direct", label);
+      const before = requests.length, asked = matched().length, queued = jobPosts().length;
+      await js(`$("notice").textContent=""; $("paste").value=${JSON.stringify(wrapper)}; $("send").click()`);
+      await waitFor(() => matched().length === asked + 1, `${label}: no match lookup`);
+      if (queues) {
+        await waitFor(() => jobPosts().length === queued + 1, `${label}: not queued`);
+        await until(`$("notice").textContent === "Queued."`);
+        const post = jobPosts().at(-1);
+        assert.ok(requests.indexOf(matched().at(-1)) < requests.indexOf(post), label);
+        assert.deepEqual(JSON.parse(post.postData).source, {type:"torbox",kind:"torrent",item:2,file:0}, label);
+      } else {
+        await until(files.length ? `$("notice").textContent.includes("unique")` : `$("notice").textContent.includes("latest 50")`);
+        assert.equal(jobPosts().length, queued, label);
+        assert.notEqual(await js(`$("notice").textContent`), "Queued.", label);
+      }
+      const sent = requests.slice(before);
+      assert.equal(sent.filter(r => r.url.includes("/torbox/")).length, 1, label);
+      assert.ok(matched().slice(asked).every(r => r.method === "POST" && !r.hasPostData && r.postData === undefined), label);
+      for (const secret of [wrapper, "Lantern", "elfmagic", lanternDigest])
+        assert.ok(sent.every(r => !JSON.stringify(r).includes(secret)), `${label}: sent ${secret.slice(0, 12)}`);
+    }
+  };
+  await hosted("owner");
+  await js(`document.querySelector("[data-tab=settings]").click()`);
+  await until(`$("concurrent").value === "2"`);
+  await js(`$("speed").value="40"; $("limits").requestSubmit()`);
+  await until(`$("notice").textContent === "Limits saved."`);
+  assert.equal(limits.max_download_mbps, 40);
+  await js(`$("name").value="phone"; $("issue").requestSubmit()`);
+  await until(`$("modal").open`);
+  assert.equal(await js(`document.querySelector("code").textContent`), "CANARY-issued");
+  await js(`$("close").click()`);
+  // Watch Later cleanup: list, cancel, then remove one file by explicit confirmation.
+  const cleanup = part => requests.filter(r => r.url === `${origin}/api/v1/cleanup/${part}`);
+  const articles = `[...$("detail").querySelectorAll("article")]`;
+  const labelled = text => `[...$("detail").querySelectorAll("button")].filter(b => b.textContent === ${JSON.stringify(text)})`;
+  const listed = async () => {
+    const before = cleanup("items").length;
+    await js(`$("watch").click()`);
+    await until(`$("modal").open && ${articles}.length === ${watch.length}`);
+    assert.equal(cleanup("items").length, before + 1);
+    const request = cleanup("items").at(-1);
+    assert.equal(request.method, "POST");
+    assert.ok(!request.hasPostData && request.postData === undefined, "cleanup list sent a body");
+    const shown = await js(`${articles}.map(a => ({text:a.textContent, buttons:[...a.querySelectorAll("button")].map(b => b.textContent)}))`);
+    watch.forEach((item, index) => {
+      assert.ok(shown[index].text.includes(item.relative), `Watch Later name ${index} is not shown as text`);
+      assert.deepEqual(shown[index].buttons, item.active === false ? ["Select for removal"] : [], item.job_id);
+    });
+    assert.equal(await js(`${labelled("Remove file")}.length + $("detail").querySelectorAll("img,script,a,iframe,svg").length`), 0);
+    assert.equal(await js(`document.title`), "Media inbox");
+  };
+  const select = async item => {
+    const before = cleanup("select").length;
+    await js(`${articles}[${watch.indexOf(item)}].querySelector("button").click()`);
+    await until(`${labelled("Remove file")}.length === 1`);
+    assert.equal(cleanup("select").length, before + 1);
+    assert.deepEqual(JSON.parse(cleanup("select").at(-1).postData), {job_id:item.job_id, source:item.source});
+    assert.equal(await js(`$("modal").open && $("detail").textContent.includes(${JSON.stringify(item.relative)})`), true);
+    assert.equal(await js(`$("detail").querySelectorAll("img,script,a,iframe,svg").length`), 0);
+    assert.equal(cleanup("confirm").length, 0);
+  };
+  assert.equal(await js(`$("owner").contains($("watch")) && $("watch").getClientRects().length > 0`), true);
+  assert.equal(cleanup("items").length, 0);
+  await listed();
+  const [idle, lured] = watch.slice(3);
+  await select(idle);
+  await js(`$("close").click()`);
+  await until(`!$("modal").open && !$("detail").children.length`);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(cleanup("confirm").length, 0);
+  assert.equal(watch.length, 5);
+  await listed();
+  await select(lured);
+  await js(`${labelled("Remove file")}[0].click()`);
+  await until(`!$("modal").open`);
+  assert.equal(cleanup("confirm").length, 1);
+  assert.deepEqual(JSON.parse(cleanup("confirm")[0].postData), {confirm:"confirm-2-W5"});
+  assert.deepEqual(watch.map(item => item.job_id), ["W1", "W2", "W3", "W4"]);
+  await listed();
+  assert.equal(await js(`$("detail").textContent.includes("Remove file") || !!document.querySelector("img")`), false);
+  assert.equal(cleanup("select").length, 2);
+  const ownerCleanup = requests.filter(r => r.url.includes("/cleanup/")).length;
+  await js(`$("close").click(); $("logout").click()`);
+  await until(`!$("login").hidden`);
+  await js(`$("access").value="token"; $("secret").value="CANARY-device"; $("login").requestSubmit()`);
+  await until(`$("jobs").children.length === 3`);
+  assert.equal(await js(`$("owner").hidden && !$("jobs").textContent.includes("Inspect")`), true);
+  await hosted("phone");
+  await js(`document.querySelector("[data-tab=add]").click(); $("kind").value="stream"; source();
+            $("paste").value=${JSON.stringify(wrapper)}; $("send").click()`);
+  await until(`$("notice").textContent.includes("Nothing sent")`);
+  assert.equal(await js(`$("matches").childElementCount`), 0);
+  assert.equal(await js(`document.documentElement.scrollWidth <= 360`), true);
+  await js(`document.querySelector("[data-tab=settings]").click()`);
+  await until(`!$("settings").hidden && $("current").textContent.startsWith("Imports")`);
+  assert.equal(await js(`($("watch")?.getClientRects().length ?? 0) + $("detail").children.length`), 0);
+  assert.equal(await js(`$("modal").open`), false);
+  await js(`document.querySelector("[data-tab=queue]").click()`);
+  await until(`!$("queue").hidden && $("jobs").children.length === 3`);
+  assert.equal(requests.filter(r => r.url.includes("/cleanup/")).length, ownerCleanup);
+  await js(`document.querySelector("#jobs button").click()`);
+  await until(`$("notice").textContent === "Request accepted."`);
+  name = undefined;
+  await js(`$("refresh").click()`);
+  await until(`!$("login").hidden`);
+  assert.equal(await js(`localStorage.length + sessionStorage.length + document.cookie.length`), 0);
+  assert.equal(await js(`document.body.textContent.includes("CANARY")`), false);
+  const submissions = () => requests.filter(r => r.url.endsWith("/jobs") && r.method === "POST");
+  const count = submissions().length;
+  await send("Page.navigate", {url:origin+"/share"});
+  await until(`typeof shared !== "undefined" && shared.includes("CANARY-share") && !$("login").hidden`);
+  await js(`$("access").value="token"; $("secret").value="CANARY-device"; $("login").requestSubmit()`);
+  await until(`$("paste").value.includes("CANARY-share") && !$("add").hidden`);
+  assert.equal(submissions().length, count);
+  assert.equal(await js("location.href"), origin+"/");
+  await js(`$("send").click(); $("send").click()`);
+  await until(`$("notice").textContent === "Queued."`);
+  assert.equal(submissions().length, count + 1);
+  assert.ok(submissions().at(-1).postData.includes("CANARY-share"));
+  assert.ok(requests.every(r => !r.url.includes("CANARY") && !r.postData?.includes("CANARY-stream")));
+  assert.deepEqual(errors, []);
+  console.log(`360px Chromium: ${vectors.length} local stream checks, confirmation, hosted matches, share, roles, queue, Watch Later cleanup and expiry passed`);
+} finally {
+  clearTimeout(timer);
+  if (browser.exitCode === null && !browser.signalCode) {
+    const exited = once(browser, "exit");
+    browser.kill();
+    await exited;
+  }
+  await rm(profile, {recursive:true, force:true});
+}

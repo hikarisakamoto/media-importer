@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Node.js
+node_modules/
+
+# Local settings and secrets: never commit them. The examples are tracked.
+.env
+.env.*
+*.env
+!*.env.example
+secrets/
+
+# State
+*.sqlite
+*.sqlite-*
+*.db
+state/

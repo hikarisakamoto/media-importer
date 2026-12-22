@@ -1,0 +1,140 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the run it supersedes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Every job runs only in a public repository, on a standard GitHub-hosted runner.
+
+jobs:
+  inbox:
+    name: Inbox unit tests
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install the locked requirements
+        run: >-
+          python -m pip install --no-cache-dir --require-hashes --only-binary=:all:
+          -r inbox/requirements.txt -r inbox/requirements-test.txt
+      - name: Smoke check
+        working-directory: inbox
+        run: python -B -m media_inbox --smoke
+      - name: Unit tests, no test may be skipped
+        working-directory: inbox
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -m pytest -p no:cacheprovider -q -rs tests | tee "$RUNNER_TEMP/pytest.log"
+          if grep -Eq '[0-9]+ (skipped|subtests skipped)' "$RUNNER_TEMP/pytest.log"; then
+            echo "::error::tests were skipped"
+            exit 1
+          fi
+
+  clients:
+    name: Client, decoder, reference and stub tests
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq
+      - name: Bash client
+        run: |
+          python3 -B cli/test_media.py 2>&1 | tee "$RUNNER_TEMP/cli.log"
+          if grep -q 'skipped=' "$RUNNER_TEMP/cli.log"; then echo "::error::tests were skipped"; exit 1; fi
+      - name: Stream decoder
+        run: |
+          node --test-reporter=tap tests/js/test-stream.mjs | tee "$RUNNER_TEMP/stream.log"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/stream.log" || { echo "::error::tests were skipped"; exit 1; }
+          grep -qx '# todo 0' "$RUNNER_TEMP/stream.log" || { echo "::error::tests were left to do"; exit 1; }
+      - name: Stream field reference
+        working-directory: tests/reference
+        run: |
+          python3 -B -m unittest test_stream_fields 2>&1 | tee "$RUNNER_TEMP/reference.log"
+          if grep -q 'skipped=' "$RUNNER_TEMP/reference.log"; then echo "::error::tests were skipped"; exit 1; fi
+      - name: Stub provider
+        working-directory: tests/integration
+        run: |
+          python3 -B -m unittest test_stub_provider 2>&1 | tee "$RUNNER_TEMP/stub.log"
+          if grep -q 'skipped=' "$RUNNER_TEMP/stub.log"; then echo "::error::tests were skipped"; exit 1; fi
+
+  inbox-image:
+    name: Inbox image (runs the unit tests in its test stage)
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build --progress=plain -t media-importer-ci-inbox inbox/
+
+  engine-image:
+    name: Engine image and its option test
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build --progress=plain -t media-importer-ci-engine engine/
+      - name: Test the built image
+        run: engine/tests/test_image.sh media-importer-ci-engine
+
+  tree:
+    name: Tracked files
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: No large files, databases or env files
+        run: |
+          status=0
+          while IFS= read -r -d '' file; do
+            if [ -f "$file" ] && [ "$(stat -c %s -- "$file")" -gt 1048576 ]; then
+              echo "::error file=$file::larger than 1 MiB"
+              status=1
+            fi
+            name=${file##*/}
+            case "$name" in
+              *.sqlite|*.sqlite3|*.sqlite-*|*.db|.env|*.env)
+                echo "::error file=$file::databases and env files must not be tracked"
+                status=1;;
+              .env.*)
+                case "$name" in
+                  *.example) ;;
+                  *) echo "::error file=$file::env files must not be tracked"; status=1;;
+                esac;;
+            esac
+          done < <(git ls-files -z)
+          exit "$status"
