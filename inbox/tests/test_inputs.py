@@ -1,11 +1,10 @@
-import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from media_inbox.db import Queue
-from media_inbox.inputs import Inputs, Resubmit, job_html, log_line
+from media_inbox.inputs import Inputs, Resubmit
 
 
 class InputTests(unittest.TestCase):
@@ -35,9 +34,9 @@ class InputTests(unittest.TestCase):
             self.assertNotIn(self.marker, "\n".join(db.iterdump()))
             for path in self.root.glob("jobs.db*"):
                 self.assertNotIn(self.marker.encode(), path.read_bytes())
-        row.update(last_error_text=self.url, title_hint=self.url, submitter=self.url)
-        self.assertEqual(json.loads(log_line(row))["input"], "direct")
-        for value in (str(recovered), repr(recovered), log_line(row), job_html(row)):
+        self.assertEqual(row["input_redacted"], "direct")
+        self.assertNotIn(self.marker, repr(row))
+        for value in (str(recovered), repr(recovered)):
             self.assertNotIn(self.marker, value)
         restarted.request_control(job, "cancel")
         restarted.finish_control(job, "cancel")

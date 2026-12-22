@@ -17,7 +17,6 @@ import os
 import re
 import stat
 import unicodedata
-from collections import Counter
 from dataclasses import dataclass
 
 VIDEO = frozenset({".mkv", ".mp4", ".m4v", ".mov", ".avi", ".ts", ".m2ts", ".webm"})
@@ -62,17 +61,6 @@ class Inventory:
     decision: str               # proceed, review or quarantine
     reasons: tuple[str, ...]
     entries: tuple[Entry, ...]
-
-    @property
-    def event(self) -> dict:
-        """A summary for the job's event log: codes and counts, no file names."""
-        return {
-            "decision": self.decision,
-            "reasons": list(self.reasons),
-            "roles": dict(sorted(Counter(e.role for e in self.entries).items())),
-            "files": len(self.entries),
-            "bytes": sum(e.size for e in self.entries),
-        }
 
 
 def _folded(name: str) -> str:

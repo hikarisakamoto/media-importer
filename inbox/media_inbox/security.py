@@ -261,14 +261,3 @@ def connection(vetted: Vetted, timeout: float = 15.0) -> http.client.HTTPConnect
         conn = http.client.HTTPConnection(d.host, d.port, timeout=timeout)
     conn._create_connection = _pinned_connect(vetted.addresses)
     return conn
-
-
-def head_request(vetted: Vetted, headers: Mapping[str, str]) -> Reply:
-    """Default Requester: a HEAD probe over a pinned connection, no automatic redirects."""
-    conn = connection(vetted)
-    try:
-        conn.request("HEAD", vetted.destination.target, headers=dict(headers))
-        response = conn.getresponse()
-        return Reply(response.status, response.getheader("Location"))
-    finally:
-        conn.close()

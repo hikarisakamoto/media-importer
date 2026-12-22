@@ -21,7 +21,7 @@ from media_inbox import direct as module
 from media_inbox.aria2 import Driver
 from media_inbox.db import Queue
 from media_inbox.direct import Direct, Held, Probe, Rejected, Retry, check, request, retry_after
-from media_inbox.inputs import Inputs, log_line
+from media_inbox.inputs import Inputs
 from media_inbox.security import Destination, DestinationError, Vetted
 
 NOW = 1_800_000_000.0
@@ -796,7 +796,7 @@ class Redaction(Case):
         text = [self.dump()]
         for job in (ok, refused, unsafe, busy):
             row = self.row(job)
-            text += [log_line(row), repr(dict(row))]
+            text += [repr(dict(row))]
             self.assertEqual(row["input_redacted"], "direct")
             self.assertIsNone(row["last_error_text"])
         transfer, = transfers

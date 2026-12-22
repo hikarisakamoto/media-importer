@@ -301,7 +301,7 @@ class ConnectionTests(OfflineTestCase):
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
 
-    def test_head_request_over_pinned_socket(self):
+    def test_request_over_pinned_socket(self):
         client, server = socket.socketpair()
         self.addCleanup(server.close)
         server.sendall(b"HTTP/1.1 302 Found\r\nLocation: https://mirror.example.org/x\r\nContent-Length: 0\r\n\r\n")
@@ -317,8 +317,15 @@ class ConnectionTests(OfflineTestCase):
         def pinned(address, *args):
             dialled.append(address)
             return Pinned()
-        with mock.patch.object(security.socket, "create_connection", pinned):
-            reply = security.head_request(self.vetted("http"), {"Range": "bytes=0-0"})
+        vetted = self.vetted("http")
+        conn = security.connection(vetted)
+        try:
+            with mock.patch.object(security.socket, "create_connection", pinned):
+                conn.request("HEAD", vetted.destination.target, headers={"Range": "bytes=0-0"})
+                response = conn.getresponse()
+            reply = Reply(response.status, response.getheader("Location"))
+        finally:
+            conn.close()
         self.assertEqual(reply, Reply(302, "https://mirror.example.org/x"))
         self.assertEqual(dialled, [(PUBLIC_V6, 80)])
         sent = server.recv(4096).decode()

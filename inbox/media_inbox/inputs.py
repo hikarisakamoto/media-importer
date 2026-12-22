@@ -2,7 +2,6 @@
 
 import hashlib
 import hmac
-import html
 import json
 import os
 import re
@@ -112,17 +111,3 @@ class Inputs:
             except InvalidTag:
                 pass
         raise Resubmit("verified-resubmission-required")
-
-
-def public_job(row):
-    """Single allowlist for status, events and logs; no caller or resolver free text."""
-    return {"id": row["id"], "state": row["state"], "input": row["input_redacted"],
-            "bytes_done": row["bytes_done"], "attempts": row["attempts"]}
-
-
-def log_line(row):
-    return json.dumps(public_job(row), separators=(",", ":"))
-
-
-def job_html(row):
-    return f"<pre>{html.escape(log_line(row))}</pre>"
