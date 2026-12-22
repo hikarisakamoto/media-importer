@@ -129,6 +129,17 @@ settings**, then under **Danger Zone** **Change visibility**, select **Public** 
 name. A public package cannot be made private again. Until then, pulling and `gh attestation verify` with an
 image reference need a sign-in that can read the package.
 
+Check before changing anything: at this project's first release (`v0.1.0-rc.1`) both images could be read
+without a sign-in as soon as the workflow had finished, with no change to the package settings. A request
+for the manifest with an anonymous token answers `200` for a public package:
+
+```sh
+token=$(curl -s "https://ghcr.io/token?scope=repository:<owner>/media-importer/inbox:pull" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $token" \
+  -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' \
+  "https://ghcr.io/v2/<owner>/media-importer/inbox/manifests/X.Y.Z"
+```
+
 ## Withdraw a bad release
 
 Never delete, move or reuse a tag; deployments pin digests and people verify tags.

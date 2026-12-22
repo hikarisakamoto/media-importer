@@ -5,7 +5,7 @@ All notable changes to this project are listed here.
 ## Unreleased
 
 First public import of the inbox, the engine and the command-line client, which so far ran privately.
-There are no released images yet.
+The first images are those of the release candidate `0.1.0-rc.1`.
 
 ### Changed
 
@@ -85,7 +85,7 @@ There are no released images yet.
   linux/amd64, pushes them to the GitHub container registry under the exact version with a build
   provenance attestation and a bill of materials each, and creates a release with the image digests, the
   client archive, the engine's corresponding source, the contracts and the database schema. See
-  `docs/releasing.md`. No release has been made yet.
+  `docs/releasing.md`. Its first run made the release candidate `v0.1.0-rc.1`.
 - Weekly Dependabot updates for the workflows' GitHub Actions.
 
 ### Fixed
