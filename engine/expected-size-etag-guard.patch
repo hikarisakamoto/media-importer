@@ -6,23 +6,37 @@ expected-size, no Transfer-Encoding or Content-Encoding, and, when expected-etag
 equal to it. Any other response aborts the download with "Response outside reservation". Redirects are refused
 too, and cookies are not stored for such downloads. With expected-size 0 (the default) aria2 behaves as upstream.
 
+Each source file the patch changes gets a one-line notice below its copyright header saying so, with the year.
+
 --- a/src/prefs.h
 +++ b/src/prefs.h
-@@ -143,2 +143,4 @@
+@@ -34,2 +34,3 @@
+ /* copyright --> */
++// Modified in 2026 to add the reservation options expected-size and expected-etag.
+ #ifndef D_PREFS_H
+@@ -143,2 +144,4 @@
  extern PrefPtr PREF_LOWEST_SPEED_LIMIT;
 +extern PrefPtr PREF_EXPECTED_SIZE;
 +extern PrefPtr PREF_EXPECTED_ETAG;
  // value: 1*digit
 --- a/src/prefs.cc
 +++ b/src/prefs.cc
-@@ -186,2 +186,4 @@
+@@ -34,2 +34,3 @@
+ /* copyright --> */
++// Modified in 2026 to add the reservation options expected-size and expected-etag.
+ #include "prefs.h"
+@@ -186,2 +187,4 @@
  PrefPtr PREF_LOWEST_SPEED_LIMIT = makePref("lowest-speed-limit");
 +PrefPtr PREF_EXPECTED_SIZE = makePref("expected-size");
 +PrefPtr PREF_EXPECTED_ETAG = makePref("expected-etag");
  // value: 1*digit
 --- a/src/OptionHandlerFactory.cc
 +++ b/src/OptionHandlerFactory.cc
-@@ -853,4 +853,18 @@
+@@ -34,2 +34,3 @@
+ /* copyright --> */
++// Modified in 2026 to add the reservation options expected-size and expected-etag.
+ #include "OptionHandlerFactory.h"
+@@ -853,4 +854,18 @@
    }
 +  {
 +    OptionHandler* op(new DefaultOptionHandler(
@@ -43,19 +57,31 @@ too, and cookies are not stored for such downloads. With expected-size 0 (the de
          PREF_LOWEST_SPEED_LIMIT, TEXT_LOWEST_SPEED_LIMIT, "0", 0));
 --- a/src/HttpHeader.h
 +++ b/src/HttpHeader.h
-@@ -82,2 +82,3 @@
+@@ -34,2 +34,3 @@
+ /* copyright --> */
++// Modified in 2026 to add the reservation options expected-size and expected-etag.
+ #ifndef D_HTTP_HEADER_H
+@@ -82,2 +83,3 @@
      DIGEST,
 +    ETAG,
      INFOHASH, // Used for BitTorrent LPD
 --- a/src/HttpHeader.cc
 +++ b/src/HttpHeader.cc
-@@ -234,2 +234,3 @@
+@@ -34,2 +34,3 @@
+ /* copyright --> */
++// Modified in 2026 to add the reservation options expected-size and expected-etag.
+ #include "HttpHeader.h"
+@@ -234,2 +235,3 @@
      "digest",
 +    "etag",
      "infohash",
 --- a/src/HttpResponseCommand.cc
 +++ b/src/HttpResponseCommand.cc
-@@ -156,3 +156,23 @@
+@@ -34,2 +34,3 @@
+ /* copyright --> */
++// Modified in 2026 to add the reservation options expected-size and expected-etag.
+ 
+@@ -156,3 +157,23 @@
    // check HTTP status code
    httpResponse->validateResponse();
 -  httpResponse->retrieveCookie();
