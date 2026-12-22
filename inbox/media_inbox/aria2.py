@@ -1,8 +1,21 @@
-"""Single-worker dispatch and recovery. No provider URLs in durable state or diagnostics."""
+"""Single-worker dispatch and recovery. No provider URLs in durable state or diagnostics.
+
+A download reaches the engine only when the engine proves it enforces the reservation
+(`Rpc.ensure_guard`). Otherwise new work is held like a closed egress gate: `Driver.gate` answers
+False, so the fetchers start nothing, and `dispatch` raises `NotReady` (an `RpcError`, never a
+`Conflict`), so the worker's pass ends and every job stays pending. Each download
+is added paused and started only after the engine shows it carries the size and ETag that were sent
+(`Rpc.start_guarded`); a download without them is removed unstarted and counts as a failed attempt,
+as does an `addUri` the engine refuses.
+
+Log lines go to standard error as `media-inbox: <event> (<code>)` and carry only fixed codes and
+counts, never a URL or engine text.
+"""
 
 import hashlib
 import re
 import stat
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -11,7 +24,21 @@ from pathlib import Path
 from .db import Conflict
 from .discard import discard
 from .egress import enforced
+from .rpc import RpcError, RpcRefused, Unguarded
 from .security import Vetted
+
+HELD_REPEAT = 3600.0  # seconds before a dispatch still held for the same reason logs it again
+
+
+class NotReady(RpcError):
+    """The engine may not get a new download now: it does not prove the reservation guard. An
+    `RpcError`, so a worker pass treats it like an engine outage."""
+
+    text = "aria2 not ready"
+
+
+def _log(event, code):
+    print(f"media-inbox: {event} ({code})", file=sys.stderr, flush=True)
 
 
 @dataclass(frozen=True)
@@ -62,15 +89,74 @@ def classify(code):
 class Driver:
     def __init__(self, queue, rpc, *, storage, gate=enforced, incoming=Path("/data/downloads/incoming"),
                  clock=time.monotonic):
-        self.queue, self.rpc, self.gate = queue, rpc, gate
+        self.queue, self.rpc, self.egress = queue, rpc, gate
         self.storage = storage
         self.incoming, self.clock = incoming, clock
         self.next_poll = 0
         self.lock = threading.Lock()
+        self.held_at = None  # clock time of the last "dispatch held" line; None while not held
+
+    @property
+    def gate(self):
+        """What the fetchers ask before any work towards a new download: True only when the egress
+        gate (the callable given as `gate`) is True and the engine is ready (`_ready`). Assigning a
+        callable replaces the egress part; readiness is always asked too."""
+        return self._gate
+
+    @gate.setter
+    def gate(self, egress):
+        self.egress = egress
+
+    def _gate(self, job_id, size):
+        if self.egress(job_id, size) is not True:
+            return False
+        try:
+            self._ready()
+        except RpcError:
+            return False
+        return True
 
     def _check(self, job_id, size):
-        if self.gate(job_id, size) is not True:
+        if self.egress(job_id, size) is not True:
             raise Conflict("Transfer gates closed")
+
+    def _ready(self):
+        """Raise `NotReady` while the engine does not prove the guard."""
+        try:
+            self.rpc.ensure_guard()
+        except Unguarded:
+            now = self.clock()
+            if self.held_at is None or now - self.held_at >= HELD_REPEAT:
+                self.held_at = now
+                _log("dispatch held", "engine-unguarded")
+            raise NotReady from None
+        self.held_at = None
+
+    def _discard(self, gid):
+        """Remove a download that never started, and its result if the engine kept one."""
+        self.rpc.call("forceRemove", gid)
+        try:
+            self.rpc.call("removeDownloadResult", gid)
+        except RpcRefused:
+            pass  # a download removed while waiting leaves no result behind
+
+    def _refused(self, job_id, gid, code):
+        """The engine answered but holds no transfer for this intent: a failed attempt, counted."""
+        if gid in self.rpc.snapshot():
+            raise RpcError  # not settled yet: the poll reconciles the intent
+        self.queue.reconcile(job_id, gid, found=False)
+        self.queue.fail_attempt(job_id)
+        _log("dispatch failed", code)
+
+    def _start(self, job_id, gid, options):
+        """Start the paused download `gid` if it carries the reservation; True when it was started."""
+        try:
+            self.rpc.start_guarded(gid, options)
+        except Unguarded:
+            self._discard(gid)
+            self._refused(job_id, gid, "download-unguarded")
+            return False
+        return True
 
     def dispatch(self, job_id, transfer):
         with self.lock:
@@ -89,6 +175,7 @@ class Driver:
         if transfer.etag is not None and not re.fullmatch(r'"[!#-~]{1,256}"', transfer.etag):
             raise Conflict("Invalid validator")
         self._check(job_id, transfer.size)
+        self._ready()
         rows = self.rpc.snapshot()
         directory = f"/downloads/{job_id}"
         if any(row["dir"] == directory and row["status"] in {"active", "waiting", "paused"}
@@ -111,8 +198,11 @@ class Driver:
         if gid is None:
             return None
         connections = str(transfer.splits) if transfer.range_verified and transfer.etag else "1"
+        # Every value is a JSON string: the engine takes a number for expected-size without an
+        # error and leaves the guard off. "pause" holds the download until start_guarded has seen
+        # the reservation on it.
         options = {"gid": gid, "dir": directory, "out": transfer.name, "split": connections,
-                   "expected-size": str(transfer.size),
+                   "expected-size": str(transfer.size), "pause": "true",
                    "max-connection-per-server": connections, "max-tries": "1",
                    "continue": "true" if control else "false", "always-resume": "true",
                    "allow-overwrite": "false", "auto-file-renaming": "false"}
@@ -120,8 +210,15 @@ class Driver:
             options["expected-etag"] = transfer.etag
         self._check(job_id, transfer.size)
         # A lost response leaves an unknown intent. Never issue a second add on timeout.
-        if self.rpc.call("addUri", [transfer.source.destination.url], options) != gid:
+        try:
+            added = self.rpc.call("addUri", [transfer.source.destination.url], options)
+        except RpcRefused:
+            self._refused(job_id, gid, "engine-refused")
+            return None
+        if added != gid:
             raise Conflict("Dispatch outcome unknown")
+        if not self._start(job_id, gid, options):
+            return None
         self.queue.reconcile(job_id, gid, found=True)
         return gid
 
@@ -147,7 +244,7 @@ class Driver:
                                  OR control IS NOT NULL OR state IN ('downloading','paused')""").fetchall()
         rows = self.rpc.snapshot()
         healthy = self.storage.healthy()
-        allowed = self.gate(None, 0) is True
+        allowed = self.egress(None, 0) is True
         owned = {j["dispatch_key"]: "/downloads/" + j["id"] for j in jobs}
         orphan = False
         for gid, row in rows.items():
@@ -166,6 +263,13 @@ class Driver:
             if row and row["dir"] != owned[gid]:
                 raise Conflict("Transfer directory mismatch")
             if job["dispatch_status"] == "unknown":
+                if row and row["status"] == "paused":
+                    # Added paused and never started (a reply was lost): prove and start it now.
+                    # Only the size can be checked again; the engine has both options or neither.
+                    if (not healthy or not allowed
+                            or not self._start(job["id"], gid, {"expected-size": str(job["expected_size"])})):
+                        continue
+                    row = dict(row, status="waiting")
                 self.queue.reconcile(job["id"], gid, found=row is not None)
                 if not row:
                     continue

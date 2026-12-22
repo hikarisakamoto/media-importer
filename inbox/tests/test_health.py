@@ -16,7 +16,7 @@ from unittest import mock
 from media_inbox import health
 from media_inbox.db import Queue
 from media_inbox.health import CHECKS, Health
-from media_inbox.rpc import RpcError
+from media_inbox.rpc import RpcError, RpcRefused, Unguarded
 
 NOON = datetime(2026, 12, 17, 12, 0, tzinfo=UTC).timestamp()
 SECRET = "PROCESS_ENV_SECRET"  # stands for anything a fault might carry
@@ -45,6 +45,19 @@ class Part:
         return self.release
 
 
+class Engine(Part):
+    """The RPC client's stand-in: `call` answers like a Part; `ensure_guard` raises `guard` when it is set."""
+
+    def __init__(self, answer):
+        super().__init__(answer)
+        self.guard, self.guards = None, []
+
+    def ensure_guard(self, *, fresh=False):
+        self.guards.append(fresh)
+        if self.guard is not None:
+            raise self.guard
+
+
 def probes():
     return [thread for thread in threading.enumerate() if thread.name.startswith("health-")]
 
@@ -65,7 +78,7 @@ class HealthTests(unittest.TestCase):
         self.state.mkdir()
         self.queue = Queue(self.state / "inbox.sqlite")
         self.now = NOON
-        self.rpc, self.storage = Part({"version": "1.37.0", "enabledFeatures": []}), Part()
+        self.rpc, self.storage = Engine({"version": "1.37.0", "enabledFeatures": []}), Part()
         self.egress, self.library = Part(), Part()
         self.parts = {"aria2": self.rpc, "egress": self.egress, "library": self.library, "storage": self.storage}
         self.copy("2026-12-17")
@@ -101,7 +114,18 @@ class HealthTests(unittest.TestCase):
         self.assertTrue(all(value is True for value in result.values()))
         self.assertEqual(self.markers(), {})
         self.assertEqual(self.rpc.calls, [("getVersion",)])
+        self.assertEqual(self.rpc.guards, [True])  # a fresh proof each time, never a reused one
         self.assertEqual([part.calls for part in (self.egress, self.library, self.storage)], [[()], [()], [()]])
+
+    def test_engine_without_the_reservation_guard_fails_aria2(self):
+        for fault in (Unguarded(), RpcRefused(), RpcError()):
+            with self.subTest(fault=type(fault).__name__):
+                self.rpc.guard = fault
+                self.assertEqual(self.health.check(), dict.fromkeys(CHECKS, True) | {"aria2": False})
+                self.assertEqual(list(self.markers()), ["inbox-aria2"])
+                self.rpc.guard = None
+                self.assertTrue(all(self.health.check().values()))
+                self.assertEqual(self.markers(), {})
 
     def test_each_fault_alone_fails_only_its_check(self):
         for name, part in self.parts.items():

@@ -3,7 +3,8 @@
 `Health.check()` returns one boolean per name in `CHECKS`, always all of them, in that order:
 
     database  a write transaction on the queue database commits within DB_WAIT seconds
-    aria2     the engine answers `aria2.getVersion` over the private RPC
+    aria2     the engine answers `aria2.getVersion` over the private RPC and proves it enforces
+              the reservation (`Rpc.ensure_guard`: `getGlobalOption` lists `expected-size`)
     egress    the injected callable says outbound traffic is still filtered
     library   the injected callable says the library gate holds (cached by its owner)
     storage   `storage.healthy()`: staging within its cap, floor free, not read-only
@@ -109,7 +110,10 @@ class Health:
 
     def _aria2(self) -> bool:
         reply = self.rpc.call("getVersion")
-        return isinstance(reply, dict) and isinstance(reply.get("version"), str) and bool(reply["version"])
+        if not (isinstance(reply, dict) and isinstance(reply.get("version"), str) and reply["version"]):
+            return False
+        self.rpc.ensure_guard(fresh=True)  # raises unless the engine enforces the reservation
+        return True
 
     def _backup(self) -> bool:
         now = self.clock()
