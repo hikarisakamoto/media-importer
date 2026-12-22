@@ -373,6 +373,17 @@ class Queue:
                 raise Conflict("Invalid source failure")
             self._move(db, job, "failed", last_error_code=code)
 
+    def review_dispatch(self, job_id, code):
+        """Hand a job whose dispatch failed for a reason of its own to a person, as `review` with
+        `code`. A job that moved on, has a control pending or an unknown dispatch is left to the
+        engine poll: returns False and changes nothing."""
+        with self._write() as db:
+            job = self._get(db, job_id)
+            if job["state"] != "resolving" or job["control"] or job["dispatch_status"] == "unknown":
+                return False
+            self._move(db, job, "review", review_reason=code)
+            return True
+
     def prepare_dispatch(self, job_id, reserved_bytes, *, name=None, identity=None, storage=None):
         """Return the committed aria2 GID. Even a crash before send requires reconciliation."""
         with self._write() as db:

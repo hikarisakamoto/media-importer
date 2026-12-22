@@ -5,9 +5,11 @@ clocks are fixed. `request` itself is exercised against an HTTP listener on 127.
 documentation names; `TOKEN` stands for anything secret a link or a reply might carry.
 """
 
+import contextlib
 import email.utils
 import http.client
 import http.server
+import io
 import ipaddress
 import itertools
 import ssl
@@ -19,7 +21,7 @@ from unittest import mock
 
 from media_inbox import direct as module
 from media_inbox.aria2 import Driver
-from media_inbox.db import Queue
+from media_inbox.db import Conflict, Queue
 from media_inbox.direct import Direct, Held, Probe, Rejected, Retry, check, request, retry_after
 from media_inbox.inputs import Inputs
 from media_inbox.security import Destination, DestinationError, Vetted
@@ -772,6 +774,79 @@ class Gates(Case):
         self.direct.tick()
         self.assertEqual(self.outcome(bad), ("failed", "object-missing"))
         self.assertEqual(self.outcome(good), ("downloading", None))
+
+
+class Isolation(Case):
+    """One job's dispatch conflict holds that job for a person and leaves the rest of the pass alone."""
+
+    def test_a_symlinked_staging_folder_sends_only_its_job_to_review(self):
+        bad = self.submit("https://files.example.org/bad.mkv")
+        good = self.submit("https://files.example.org/good.mkv")
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (self.root / "incoming" / bad).symlink_to(elsewhere)
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.direct.tick()
+        row = self.row(bad)
+        self.assertEqual((row["state"], row["review_reason"], row["control"]), ("review", "dispatch-refused", None))
+        self.assertEqual(self.outcome(good), ("downloading", None))
+        self.assertEqual([options["dir"] for _, options in self.sent], [f"/downloads/{good}"])
+        self.assertEqual(errors.getvalue(), f"media-inbox: job {bad} needs review (dispatch-refused)\n")
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.queue.request_control(bad, "cancel")       # a person can then discard it
+        self.driver.poll()
+        self.assertEqual(self.row(bad)["state"], "cancelled")
+        self.assertTrue((self.root / "incoming" / bad).is_symlink())
+
+    def test_a_transfer_still_in_the_engine_holds_only_its_job(self):
+        bad = self.submit("https://files.example.org/bad.mkv")
+        good = self.submit("https://files.example.org/good.mkv")
+        self.rows["0123456789abcdef"] = {"gid": "0123456789abcdef", "dir": f"/downloads/{bad}",
+                                         "status": "paused", "completedLength": "0", "totalLength": "1000",
+                                         "errorCode": None}
+        with mock.patch.object(self.driver, "poll"), contextlib.redirect_stderr(io.StringIO()):
+            self.direct.tick()
+        self.assertEqual((self.row(bad)["state"], self.row(bad)["review_reason"]), ("review", "dispatch-refused"))
+        self.assertEqual(self.outcome(good), ("downloading", None))
+
+    def test_a_gate_closing_under_the_dispatch_holds_the_pass(self):
+        first = self.submit("https://files.example.org/first.mkv")
+        second = self.submit("https://files.example.org/second.mkv")
+        def closing(*_):
+            self.open = False
+            raise Conflict("Transfer gates closed")
+
+        # Open for the pass and both probes; the driver's own check finds it closed.
+        with mock.patch.object(self.driver, "_check", side_effect=closing), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.direct.tick()
+        self.assertEqual(self.outcome(first), ("resolving", None))
+        self.assertEqual(self.outcome(second), ("queued", None))
+        self.assertEqual((self.sent, errors.getvalue()), ([], ""))
+
+    def test_a_conflict_after_a_control_leaves_the_job_to_the_poll(self):
+        job = self.submit()
+        real = self.driver.dispatch
+
+        def raced(jid, transfer):
+            self.queue.request_control(jid, "cancel")
+            return real(jid, transfer)
+
+        with mock.patch.object(self.driver, "dispatch", side_effect=raced), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.direct.tick()
+        row = self.row(job)
+        self.assertEqual((row["state"], row["control"], row["review_reason"]), ("resolving", "cancel", None))
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_storage_faults_still_end_the_pass(self):
+        self.submit("https://files.example.org/first.mkv")
+        second = self.submit("https://files.example.org/second.mkv")
+        with mock.patch.object(module.Direct, "resolve", side_effect=[mock.DEFAULT, None]), \
+                mock.patch.object(self.driver, "dispatch", side_effect=OSError(28, "No space left")):
+            with self.assertRaises(OSError):
+                self.direct.tick()
+        self.assertEqual(self.outcome(second), ("queued", None))
 
 
 class Redaction(Case):

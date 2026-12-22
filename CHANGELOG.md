@@ -86,3 +86,9 @@ There are no released images yet.
 - Sending the same pause, resume, retry or cancel again while it is still pending is answered `202` and
   stores nothing new. Before, the repeat was refused with `409 invalid-state`, although the first request
   was stored and still carried out. A different control over a pending one is still `409`.
+- One job whose dispatch meets a conflict of its own, such as a staging folder that is a symbolic link
+  or a transfer still in the engine, no longer stops the processing pass for every later job and for
+  the provider adapter. That job goes to `review` with the reason `dispatch-refused`, one line
+  `media-inbox: job <id> needs review (dispatch-refused)` is logged, and the pass goes on. The direct
+  and provider passes now run independently, so an engine, disk or database fault in one does not skip
+  the other.

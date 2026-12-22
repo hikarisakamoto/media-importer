@@ -88,9 +88,18 @@ def assemble(settings, root, state, *, api=None, relay=None):
             pass
         # Reapply after an engine restart, including one between polls.
         limits.apply()
-        direct.tick()
-        if provider is not None:
-            provider.tick()
+        # The two passes are independent: a dependency fault in one does not skip the other. The
+        # first such fault is raised afterwards, as before; any other error stops the worker at once.
+        fault = None
+        for adapter in (direct, provider):
+            if adapter is None:
+                continue
+            try:
+                adapter.tick()
+            except (Conflict, RpcError, OSError, sqlite3.Error) as error:
+                fault = fault or error
+        if fault is not None:
+            raise fault
 
     return jobs, ((driver.poll, 1), (process, 5),
                   (backup.tick, 30), (health.check, 30))

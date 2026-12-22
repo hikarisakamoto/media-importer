@@ -3,11 +3,13 @@
 import http.client
 import re
 import ssl
+import sys
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 
 from . import security
 from .aria2 import Transfer
+from .db import Conflict
 from .inputs import Resubmit, _direct
 
 
@@ -167,41 +169,64 @@ class Direct:
         return Transfer(source, name, int(length), identity, ranged, tag)
 
     def tick(self):
-        """One pass over matching inputs. Reconcile unknown sends before any new work."""
+        """One pass over matching inputs. Reconcile unknown sends before any new work.
+
+        A conflict that belongs to one job (an unsafe staging folder, a transfer still in the engine,
+        metadata the engine would refuse) sends that job to review as `dispatch-refused` and the pass
+        goes on with the next job. A gate that closed under the job holds the pass, as `Held` does.
+        Engine, storage and database faults still end the pass.
+        """
         self.driver.poll()
         for job in self.queue.pending():
             if (not self.matches(job) or job["control"] or job["dispatch_status"] == "unknown"
                     or job["state"] not in self.due):
                 continue
             jid = job["id"]
-            if self.driver.gate(jid, 0) is not True or not self.driver.storage.healthy():
+            if not self._open(jid):
                 return
-            if job["state"] != "resolving":
-                self.queue.transition(jid, "resolving")
             try:
-                transfer = self.resolve(job)
-            except Held:
-                return
-            except Retry as exc:
-                self.queue.fail_attempt(jid, retry_after=exc.args[0])
-            except Resubmit:
-                self.queue.reject_source(jid, "link-expired-resubmit")
-            except Rejected as exc:
-                self.queue.reject_source(jid, exc.args[0])
-            except security.DestinationError as exc:
-                if str(exc) == "dns":
-                    self.queue.fail_attempt(jid)
-                else:
-                    self.queue.reject_source(jid, "unsafe-source")
-            except ssl.SSLCertVerificationError:
-                self.queue.reject_source(jid, "unsafe-source")
-            except (OSError, http.client.HTTPException):
+                if not self._attempt(job):
+                    return
+            except Conflict:
+                if not self._open(jid):
+                    return
+                if self.queue.review_dispatch(jid, "dispatch-refused"):
+                    print(f"media-inbox: job {jid} needs review (dispatch-refused)",
+                          file=sys.stderr, flush=True)
+
+    def _open(self, jid):
+        return self.driver.gate(jid, 0) is True and self.driver.storage.healthy()
+
+    def _attempt(self, job):
+        """Resolve and dispatch one job. False when a gate holds the rest of the pass."""
+        jid = job["id"]
+        if job["state"] != "resolving":
+            self.queue.transition(jid, "resolving")
+        try:
+            transfer = self.resolve(job)
+        except Held:
+            return False
+        except Retry as exc:
+            self.queue.fail_attempt(jid, retry_after=exc.args[0])
+        except Resubmit:
+            self.queue.reject_source(jid, "link-expired-resubmit")
+        except Rejected as exc:
+            self.queue.reject_source(jid, exc.args[0])
+        except security.DestinationError as exc:
+            if str(exc) == "dns":
                 self.queue.fail_attempt(jid)
             else:
-                if transfer is None:
-                    continue  # Provider deferred the job before issuing a link.
-                if job["last_error_code"] == "recheck-source":
-                    # A successful probe after a failed full GET is not a free retry.
-                    self.queue.fail_attempt(jid)
-                else:
-                    self.driver.dispatch(jid, transfer)
+                self.queue.reject_source(jid, "unsafe-source")
+        except ssl.SSLCertVerificationError:
+            self.queue.reject_source(jid, "unsafe-source")
+        except (OSError, http.client.HTTPException):
+            self.queue.fail_attempt(jid)
+        else:
+            if transfer is None:
+                return True  # Provider deferred the job before issuing a link.
+            if job["last_error_code"] == "recheck-source":
+                # A successful probe after a failed full GET is not a free retry.
+                self.queue.fail_attempt(jid)
+            else:
+                self.driver.dispatch(jid, transfer)
+        return True

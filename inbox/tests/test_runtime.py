@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from media_inbox import runtime
 from media_inbox.auth import Request
+from media_inbox.db import Conflict
 from media_inbox.providers import ProviderError
 from media_inbox.rpc import RpcError
 from media_inbox.settings import ConfigError, Settings
@@ -203,3 +204,40 @@ class ProviderAssembly(unittest.TestCase):
         self.assertEqual(Path(worker.secret), self.root / "providers")
         self.assertIsNotNone(jobs.providers.torbox)
         self.untouched()  # assembling calls neither the provider nor the relay
+
+
+    # The direct pass and the provider pass run independently in the worker's processing task.
+    def process(self, direct_error=None, provider_error=None):
+        with patch.object(runtime, "Direct") as direct, patch.object(runtime, "TorBox") as provider, \
+                patch.object(runtime, "Limits"), patch.object(runtime, "Organiser"):
+            direct.return_value.tick.side_effect = direct_error
+            provider.return_value.tick.side_effect = provider_error
+            _, tasks = self.assemble("query", api=self.api, relay=self.relay)
+            process = dict((interval, work) for work, interval in tasks)[5]
+            try:
+                process()
+            finally:
+                self.ticks = (direct.return_value.tick.call_count, provider.return_value.tick.call_count)
+
+    def test_a_fault_in_the_direct_pass_does_not_skip_the_provider_pass(self):
+        for error in (Conflict("Unsafe staging path"), RpcError(), OSError(5, "I/O"), sqlite3.OperationalError()):
+            with self.subTest(error=type(error).__name__):
+                with self.assertRaises(type(error)) as caught:
+                    self.process(direct_error=error)
+                self.assertIs(caught.exception, error)        # still reported to the periodic runner
+                self.assertEqual(self.ticks, (1, 1))
+
+    def test_the_first_fault_is_raised_after_both_passes(self):
+        first, second = RpcError(), OSError(28, "No space left")
+        with self.assertRaises(RpcError) as caught:
+            self.process(direct_error=first, provider_error=second)
+        self.assertIs(caught.exception, first)
+        self.assertEqual(self.ticks, (1, 1))
+        with self.assertRaises(OSError):
+            self.process(provider_error=second)
+        self.assertEqual(self.ticks, (1, 1))
+
+    def test_a_programming_error_still_stops_at_once(self):
+        with self.assertRaises(TypeError):
+            self.process(direct_error=TypeError("fixture"))
+        self.assertEqual(self.ticks, (1, 0))

@@ -48,7 +48,7 @@ first. Inside that process:
 | Listener | Accepts connections on port 8080. Only the gateway's address and `127.0.0.1` are served; any other peer is closed before a byte is read. | always |
 | Request threads | One per request: at most 8 from the gateway and 2 from `127.0.0.1` at once. One more gets `503 busy` without being read. | per request |
 | Engine poll | Reads every download the engine knows (`Driver.poll`), records progress, applies pause, resume, cancel and keep, and notices finished or failed transfers. | every second, with a five-second minimum between engine reads unless a control is waiting |
-| Processing | In order: the organiser (one finished or reviewed job per pass), the engine limits (sent again after an engine restart), the direct-link adapter, then the provider adapter. | every 5 seconds |
+| Processing | In order: the organiser (one finished or reviewed job per pass), the engine limits (sent again after an engine restart), the direct-link adapter, then the provider adapter. The two adapters run independently: an expected error in one does not skip the other. | every 5 seconds |
 | Backup | Copies the database once per daily slot. | every 30 seconds |
 | Health | Runs the six readiness checks, each in its own short-lived thread, and writes marker files. | every 30 seconds |
 | Relay | Only when the provider is enabled: serves private download grants to the engine, at most four streams at once. | per request |
@@ -90,6 +90,7 @@ methods, each of which checks the job's current state itself:
 | `resolving`, `pending-provider` or `waiting-space` to `downloading` | `Queue.reconcile` | the engine confirmed the transfer |
 | the same three to `waiting-space` | `Queue.prepare_dispatch` | the staging budget refused the reservation |
 | `resolving` to `failed` | `Queue.reject_source` | a source failed with a fixed code (for example `object-missing`, `unsafe-source`) |
+| `resolving` to `review` | `Queue.review_dispatch` | the dispatch of this one job met a conflict of its own (an unsafe staging folder, a transfer still in the engine); reason `dispatch-refused`, and the pass goes on with the next job |
 | `resolving`, `pending-provider`, `waiting-space` or `downloading` to `queued` or `failed` | `Queue.fail_attempt` | a transient failure; back-off from one minute to one hour with jitter, the eighth failure is `failed` with `retry-exhausted` |
 | `resolving` to `pending-provider` | `Queue.wait_provider` | the provider has not finished the item yet |
 | `downloading` to `link-expired` | `Queue.recheck_direct` | a direct download failed in a way that needs a fresh probe |
