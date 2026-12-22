@@ -52,4 +52,16 @@ There are no released images yet.
 - Documentation: architecture, invariants, HTTP interface, configuration, share targets and contracts in
   `docs/`, and a Compose example in `examples/compose/`.
 - Continuous integration for public copies of the repository: unit and client tests, both image builds
-  and a check of the tracked files.
+  and a check of the tracked files. Its steps run with `pipefail`, so a failing test fails its step.
+- The state read contract, version 1 (`docs/contracts/state-read.md` and `state-read.v1.json`), for
+  programs that read the inbox's database or publish its nightly copy while it is stopped. It reserves the
+  temporary-name prefix `.external-` for such writers. `inbox/tests/test_state_contract.py` checks it
+  against the code.
+- `docs/upgrading.md`, and a test that this code opens a schema-7 database written by the earlier build
+  without changing it (`inbox/tests/test_schema_v7.py`, from an SQL dump of synthetic data).
+- A release workflow: a pushed tag `vX.Y.Z` (or `vX.Y.Z-rc.N`, a pre-release) builds both images for
+  linux/amd64, pushes them to the GitHub container registry under the exact version with a build
+  provenance attestation and a bill of materials each, and creates a release with the image digests, the
+  client archive, the engine's corresponding source, the contracts and the database schema. See
+  `docs/releasing.md`. No release has been made yet.
+- Weekly Dependabot updates for the workflows' GitHub Actions.
