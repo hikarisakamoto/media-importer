@@ -316,21 +316,22 @@ class Fixture(unittest.TestCase):
         self.assertNotIn(b"private-canary", (self.root / "db").read_bytes())
         self.rpc.call.assert_not_called()
 
-    def test_webdl_is_separate_and_denial_is_explicit(self):
-        self.worker.remote = Mock(side_effect=Rejected("provider-denied"))
-        url = "https://hoster.example.org/video?token=private-canary"
-        with self.assertRaisesRegex(Rejected, "provider-denied"):
-            self.worker.prepare_remote(url)
-        self.worker.remote.side_effect = [None, None, 7]
-        result = self.worker.prepare_remote(url)
-        found = self.worker.prepare_remote(url, confirm=result["confirm"])
-        self.assertEqual(found["source"], {"type": "torbox", "kind": "webdl", "item": 7})
+    def test_a_stored_web_download_is_never_looked_up_as_a_torrent(self):
+        # An older database may hold a web download; retrying one must not fetch torrent 7.
         self.q.request_control(self.jid, "cancel")
         self.q.finish_control(self.jid, "cancel")
-        self.inputs.torbox(7, 0, kind="webdl", submitter="test")
+        legacy = "01JABCDEFGHJKMNPQRSTVWXYZ0"
+        with self.q._write() as db:
+            db.execute("""INSERT INTO jobs(id, created_at, updated_at, submitter, state, provider,
+                                           input_sha256, input_redacted, resource_ref)
+                          VALUES(?, ?, ?, 'test', 'queued', 'torbox', ?, 'torbox', ?)""",
+                       (legacy, self.now, self.now, hashlib.sha256(b"torbox:webdl:7:0").hexdigest(),
+                        json.dumps({"item": 7, "file": 0, "webdl": 1})))
         self.worker.tick()
-        self.assertIn("/webdl/requestdl?web_id=7", self.api.call_args.args[0])
-        self.assertNotIn(b"private-canary", (self.root / "db").read_bytes())
+        job = self.q.get(legacy)
+        self.assertEqual((job["state"], job["last_error_code"]), ("failed", "unsafe-source"))
+        self.api.assert_not_called()
+        self.rpc.call.assert_not_called()
 
     # -- catalogue: one bounded listing, identifiers and name digests only --------------------
 

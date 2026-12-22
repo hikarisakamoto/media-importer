@@ -253,8 +253,7 @@ class Queue:
                admission=None):
         """Only numeric TorBox references may be stored in the clear."""
         if provider == "torbox":
-            if (not isinstance(public_ref, dict) or set(public_ref) - {"webdl"} not in ({"item"}, {"item", "file"})
-                    or public_ref.get("webdl", 1) != 1
+            if (not isinstance(public_ref, dict) or set(public_ref) not in ({"item"}, {"item", "file"})
                     or any(type(v) is not int or v < 0 for v in public_ref.values()) or seal is not None):
                 raise ValueError("Invalid provider reference")
         elif provider not in (None, "direct", "volatile") or public_ref is not None:

@@ -17,11 +17,9 @@ class Resubmit(ValueError):
     """Keep the partial and await a verified source."""
 
 
-def torbox_source(kind, item, file):
-    if kind not in ("torrent", "webdl"):
-        raise ValueError("invalid-kind")
-    prefix = "torbox" if kind == "torrent" else "torbox:webdl"
-    return f"{prefix}:{item}:{file}"
+def torbox_source(item, file):
+    """The canonical text of a provider torrent item and file, hashed into `input_sha256`."""
+    return f"torbox:{item}:{file}"
 
 
 def torbox_ref(text):
@@ -80,15 +78,13 @@ class Inputs:
         return self.queue.submit(canonical, submitter=submitter, provider="direct", seal=seal,
                                  admission=admission)
 
-    def torbox(self, item, file, *, submitter, admission=None, kind="torrent"):
+    def torbox(self, item, file, *, submitter, admission=None):
         ref = {"item": item}
         if file is not None:
             ref["file"] = file
         if any(type(n) is not int or not 0 <= n < 2**63 for n in ref.values()):
             raise ValueError("invalid-selection")
-        if kind == "webdl":
-            ref["webdl"] = 1
-        return self.queue.submit(torbox_source(kind, item, file), submitter=submitter, admission=admission,
+        return self.queue.submit(torbox_source(item, file), submitter=submitter, admission=admission,
                                  provider="torbox", public_ref=ref)
 
     def recover(self, job_id, *, supplied=None):

@@ -288,13 +288,14 @@ class Jobs:
             job_id = self.inputs.direct(data["url"], submitter=name, admission=admission)
         elif set(data) == {"source"} and isinstance(data["source"], dict) and not profile:
             source = data["source"]
-            if (source.get("type") != "torbox" or set(source) - {"kind"} not in
-                    ({"type", "item"}, {"type", "item", "file"}) or
-                    ("file" in source and source["file"] is None)):
+            # Torrent items are the only provider source; "kind" may name them and nothing else.
+            if (source.get("type") != "torbox" or source.get("kind", "torrent") != "torrent"
+                    or set(source) - {"kind"} not in ({"type", "item"}, {"type", "item", "file"})
+                    or ("file" in source and source["file"] is None)):
                 raise ValueError
             self.providers.require_torbox()
             job_id = self.inputs.torbox(source["item"], source.get("file"),
-                                        submitter=name, admission=admission, kind=source.get("kind", "torrent"))
+                                        submitter=name, admission=admission)
         else:
             raise ValueError
         return 201, {"id": job_id, "state": "queued"}

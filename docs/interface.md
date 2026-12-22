@@ -208,9 +208,8 @@ Any signed-in caller. Queues one source. The body is one of:
   valid egress proof (`503` without one).
 - `{"source":{"type":"torbox","item":<n>,"file":<n>}}`: a provider item, with or without `file`. A `url`
   of the form `torbox:<item>/<file>` or the provider's dashboard link to an item is read the same way.
-  Accepted only when the provider is enabled (`422` otherwise). The source may also carry
-  `"kind":"webdl"`; such a job is accepted and then always fails, because the provider transport permits
-  torrent items only.
+  Accepted only when the provider is enabled (`422` otherwise). Only torrent items are accepted: the
+  source may carry `"kind":"torrent"`, and any other `kind` is refused with `422`.
 
 Optional fields: `category` (`movie`, `series`, `anime`, `documentary`, `video` or `auto`, the default) and
 `title` (up to 200 printable characters, no `://`). The field `auth_profile` is accepted by the parser but

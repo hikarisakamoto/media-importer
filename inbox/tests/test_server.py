@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -192,6 +193,34 @@ class JobTests(unittest.TestCase):
                       {"source": {"type": "torbox", "item": 42, "file": 0}}):
             self.assertEqual(self.post(alias), (409, {"duplicate_of": result["id"]}))
         self.assertEqual(self.post({"url": "torbox:42/0", "auth_profile": "files"})[0], 422)
+
+    def test_only_torrent_items_are_accepted_and_stored_web_downloads_stay_readable(self):
+        refused = (422, {"error": "unsupported", "reason": "invalid-input"})
+        for kind in ("webdl", "", "Torrent", None, 1):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.post({"source": {"type": "torbox", "kind": kind, "item": 7, "file": 0}}),
+                                 refused)
+        self.assertEqual(self.post({"source": {"type": "torbox", "kind": "torrent", "item": 7, "file": 0}})[0],
+                         201)
+        # An older database may hold web downloads, all failed: they still list, show and cancel.
+        legacy = "01JABCDEFGHJKMNPQRSTVWXYZ0"
+        with self.queue._write() as db:
+            db.execute("""INSERT INTO jobs(id, created_at, updated_at, submitter, state, provider,
+                                           input_sha256, input_redacted, resource_ref, last_error_code)
+                          VALUES(?, 1, 2, 'phone', 'failed', 'torbox', ?, 'torbox', ?, 'unsafe-source')""",
+                       (legacy, hashlib.sha256(b"torbox:webdl:9:0").hexdigest(),
+                        json.dumps({"item": 9, "file": 0, "webdl": 1})))
+            db.execute("""INSERT INTO events(job_id, at, from_state, to_state)
+                          VALUES(?, 2, 'resolving', 'failed')""", (legacy,))
+        listed = self.get("jobs?state=failed")["jobs"]
+        self.assertEqual([(row["id"], row["provider"], row["last_error_code"]) for row in listed],
+                         [(legacy, "torbox", "unsafe-source")])
+        shown = self.get("jobs/" + legacy)
+        self.assertEqual((shown["state"], shown["events"][-1]["to_state"]), ("failed", "failed"))
+        self.assertEqual(self.api.handle(self.device, "POST", f"/api/v1/jobs/{legacy}/cancel"),
+                         (202, {"id": legacy, "control": "cancel"}))
+        self.queue.finish_control(legacy, "cancel")
+        self.assertEqual(self.get("jobs/" + legacy)["state"], "cancelled")
 
     def test_remote_consent_owner_only(self):
         adapter = self.api.torbox = Mock()

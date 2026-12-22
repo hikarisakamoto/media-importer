@@ -33,6 +33,10 @@ There are no released images yet.
 - `JELLYFIN_NOTIFY`. Only `false` let the service start, and nothing read it. The key is now ignored like
   any other variable the inbox does not read, so an env file that still sets it keeps working; delete
   the line when convenient.
+- The provider's web downloads: the "TorBox web download" choice on the page and `"kind":"webdl"` in a
+  submission. The provider transport fetches torrent items only, so every such job failed. A submission
+  that asks for one is now refused with `422`. Web-download jobs already in a database stay listed and can
+  be cancelled; a retry fails them again without asking the provider.
 
 ### Added
 

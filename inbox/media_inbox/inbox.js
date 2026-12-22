@@ -147,7 +147,7 @@ bind($("submit"), "submit", async () => {
       throw new Failure("Use a direct HTTPS file link or enter TorBox IDs.");
     data.url = text;
   } else {
-    data.source = {type:"torbox", kind:kind === "stream" ? "torrent" : kind, item:numeric("item")};
+    data.source = {type:"torbox", kind:"torrent", item:numeric("item")};
     if (kind === "stream" || $("file").value.trim()) data.source.file = numeric("file");
   }
   $("paste").value = "";

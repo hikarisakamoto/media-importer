@@ -60,15 +60,14 @@ class TorBox(Direct):
         if row and float(row[0]) > self.queue.clock():
             raise Held
 
-    def _call(self, jid, account, endpoint, params, *, web=False):
+    def _call(self, jid, account, endpoint, params):
         self._allowed(jid)
         headers = account.headers()
         if endpoint == "requestdl":
             # The transport takes the key for requestdl only as a query parameter.
             params["token"] = account.api_key.reveal()
             headers = {}
-        group = "webdl" if web else "torrents"
-        target = f"/v1/api/{group}/{endpoint}?" + urlencode(params)
+        target = f"/v1/api/torrents/{endpoint}?" + urlencode(params)
         status, delay, raw = self.api(target, headers)
         if status == 429 or 500 <= status < 600:
             now = self.queue.clock()
@@ -164,7 +163,11 @@ class TorBox(Direct):
         return {"result": "found", "source": {"type": "torbox", "kind": kind, "item": item}}
 
     def _list(self, jid, account, ref):
-        data = self._call(jid, account, "mylist", {"id": ref["item"]}, web="webdl" in ref)
+        if "webdl" in ref:
+            # An older database may hold a web download. Its item number is not a torrent's,
+            # so never look it up as one.
+            raise Rejected("unsafe-source")
+        data = self._call(jid, account, "mylist", {"id": ref["item"]})
         return self._files(data, account, ref["item"])
 
     @staticmethod
@@ -243,8 +246,7 @@ class TorBox(Direct):
         files = self._list(jid, self._account(), ref)
         if files is None:
             raise Held
-        return {"type": "torbox", "kind": "webdl" if "webdl" in ref else "torrent",
-                "item": ref["item"], "files": list(files.values())}
+        return {"type": "torbox", "kind": "torrent", "item": ref["item"], "files": list(files.values())}
 
     def select(self, jid, source):
         if (not isinstance(source, dict) or set(source) != {"type", "kind", "item", "file"}
@@ -255,7 +257,7 @@ class TorBox(Direct):
         if (not any(row["file"] == fid for row in listing.pop("files"))
                 or source != {**listing, "file": fid}):
             raise ValueError
-        canonical = torbox_source(source["kind"], source["item"], fid)
+        canonical = torbox_source(source["item"], fid)
         digest = hashlib.sha256(canonical.encode()).hexdigest()
         with self.queue._write() as db:
             job = self.queue._get(db, jid)
@@ -308,9 +310,7 @@ class TorBox(Direct):
         if latest["control"] or latest["state"] != "resolving":
             raise Held
         deadline = self.queue.clock() + self.settings.torbox_lifetime
-        web = "webdl" in ref
-        url = self._call(jid, account, "requestdl",
-                         {"web_id" if web else "torrent_id": ref["item"], "file_id": ref["file"]}, web=web)
+        url = self._call(jid, account, "requestdl", {"torrent_id": ref["item"], "file_id": ref["file"]})
         if not isinstance(url, str):
             raise Rejected("invalid-response")
         key = account.api_key.reveal()
