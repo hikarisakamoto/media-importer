@@ -25,6 +25,11 @@ There are no released images yet.
   arguments. That build runs the unit tests in the `test` stage, which alone sets
   `MEDIA_INBOX_IMAGE_TESTS=1`. The image carries OCI labels; `version`, `revision`, `source` and
   `licenses` come from build arguments.
+- A refused submission says why. `POST /api/v1/jobs` still answers `422` with `"error":"unsupported"`,
+  and `reason` now names a fixed code such as `dns`, `address`, `addon` or `unsupported-source` instead
+  of always `invalid-input`; a provider item sent while the provider is disabled is `provider-disabled`.
+  The codes and one sentence each are in `docs/interface.md` under "Refusal reasons", and the
+  command-line client prints that sentence.
 
 ### Removed
 

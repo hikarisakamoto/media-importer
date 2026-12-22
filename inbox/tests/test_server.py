@@ -290,6 +290,54 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.post({}, self.device)[0], 401)
         self.assertEqual(self.queue.pending(), [])
 
+    def test_a_refused_submission_names_its_fixed_reason(self):
+        self.api.providers = Providers(None)
+        for data, reason in (
+                (dict(url=URL, category="poem"), "invalid-input"),
+                (dict(url="https://files.example.org/a b.mkv"), "characters"),
+                (dict(url="http://files.example.org/a.mkv"), "scheme"),
+                (dict(url="https://user:pw@files.example.org/a.mkv"), "credentials"),
+                (dict(url="https://files.localhost/a.mkv"), "host"),
+                (dict(url="https://files.example.org:8080/a.mkv"), "port"),
+                (dict(url="https://addon.strem.fun/a.mkv"), "addon"),
+                (dict(url="https://files.example.org/resolve/a.mkv"), "addon"),
+                (dict(url="https://127.0.0.1/a.mkv"), "address"),
+                (dict(url="https://files.example.org/stream/a.mkv"), "unsupported-source"),
+                (dict(url="https://files.example.org/list.m3u8"), "unsupported-source"),
+                (dict(source=dict(type="torbox", item=42, file=0)), "provider-disabled"),
+                (dict(url="torbox:42/0"), "provider-disabled")):
+            with self.subTest(reason=reason, data=data):
+                self.assertEqual(self.post(data), (422, {"error": "unsupported", "reason": reason}))
+        self.api.providers = Providers(TorBox(Secret("CANARY")))
+        self.assertEqual(self.post(dict(source=dict(type="torbox", item=2**63, file=0))),
+                         (422, {"error": "unsupported", "reason": "invalid-selection"}))
+        self.api.resolve = Mock(side_effect=OSError)
+        self.assertEqual(self.post(dict(url=URL)), (422, {"error": "unsupported", "reason": "dns"}))
+        self.assertEqual(self.queue.pending(), [])
+
+    def test_a_refusal_reply_carries_nothing_from_the_link(self):
+        for url in ("https://CANARY.example.org:9/CANARY",
+                    "https://CANARY@files.example.org/CANARY",
+                    "https://files.example.org/stream/CANARY.mkv?CANARY=1",
+                    "javascript:CANARY",
+                    "https://files.example.org/\u001b[31mCANARY",
+                    "https://xn--CANARY.example.org/a",
+                    "https://CANARY.strem.fun/play"):
+            with self.subTest(url=url):
+                self.api.resolve = lambda *_: ["10.0.0.1"]
+                status, body = self.post(dict(url=url, title="CANARY"))
+                self.assertEqual((status, body["error"]), (422, "unsupported"))
+                self.assertNotIn("canary", json.dumps(body).lower())
+                self.assertIn(body["reason"], {"invalid-input", "characters", "scheme", "credentials", "host",
+                                               "port", "addon", "dns", "address", "unsupported-source"})
+
+    def test_an_unknown_or_uncoded_error_is_still_invalid_input(self):
+        from media_inbox.server import Refused
+        for code in ("CANARY", None, ["host"], "Invalid provider reference"):
+            self.assertEqual(Refused(code).args, ("invalid-input",))
+        self.api.inputs.direct = Mock(side_effect=ValueError("Invalid source CANARY"))
+        self.assertEqual(self.post(dict(url=URL)), (422, {"error": "unsupported", "reason": "invalid-input"}))
+
     def test_owner_limits(self):
         rpc = Mock()
         rpc.call.return_value = "OK"

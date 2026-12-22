@@ -59,7 +59,7 @@ Routes under `/api/v1/` other than the account routes answer errors as JSON:
 | 409 | `{"error":"invalid-state"}` | not allowed in the job's current state |
 | 409 | `{"duplicate_of":"<job id>"}` | the same source is already queued |
 | 413 | `{"error":"body-too-large"}` | body over 64 KiB |
-| 422 | `{"error":"unsupported","reason":"invalid-input"}` | the input or a value is not accepted |
+| 422 | `{"error":"unsupported","reason":"<code>"}` | the input or a value is not accepted; a refused submission names one of the [refusal reasons](#refusal-reasons), anything else says `invalid-input` |
 | 422 | `{"error":"<code>"}` | the provider refused, for example `object-missing` |
 | 429 | `{"error":"rate-limit"}` or `{"error":"queue-full"}` | admission limits |
 | 429 | `{"error":"provider-backoff","retry_after":<seconds>}` | the provider asked to wait |
@@ -67,6 +67,27 @@ Routes under `/api/v1/` other than the account routes answer errors as JSON:
 
 The account routes (`/api/v1/session`, `/login`, `/setup`, `/logout`, `/devices…`) answer any refusal as
 `{"error":"account-request-denied"}` with the status that applies (400, 401, 403, 404, 409 or 429).
+
+## Refusal reasons
+
+A refused `POST /api/v1/jobs` (or `POST /api/v1/imports/canary`) answers
+`422 {"error":"unsupported","reason":"<code>"}`. The code is a fixed word chosen by the inbox; it never
+carries any part of the link. One plain sentence per code, for a page or a client to show:
+
+| Code | Sentence |
+|---|---|
+| `invalid-input` | The request is not one the inbox accepts: check the link, the category and the title. |
+| `characters` | The link contains spaces, control characters or characters that are not plain ASCII. |
+| `scheme` | The link must start with `https://` (or `http://`, where the inbox allows it). |
+| `credentials` | The link carries a user name or password before the host name. |
+| `host` | The host name is not a public name or address. |
+| `port` | The link uses a port the inbox does not allow. |
+| `addon` | The link belongs to a streaming add-on or is a playback or resolve address, not a file. |
+| `dns` | The host name could not be looked up. Check it, or try again later. |
+| `address` | The host name leads to a private or reserved address. |
+| `unsupported-source` | The link is a stream, a playlist, a provider page or has a `#` part, not a plain file link. |
+| `invalid-selection` | The provider item or file number is out of range. |
+| `provider-disabled` | Provider items are not accepted because the provider is not enabled on this inbox. |
 
 ## Health
 
@@ -216,7 +237,8 @@ Optional fields: `category` (`movie`, `series`, `anime`, `documentary`, `video` 
 with `422`.
 
 Reply `201 {"id":"<job id>","state":"queued"}`. Also `409 {"duplicate_of":…}`, `429` for the hourly
-limit per caller (`SUBMISSIONS_PER_HOUR`) or a full queue (`MAX_QUEUE`), `422` for anything not accepted.
+limit per caller (`SUBMISSIONS_PER_HOUR`) or a full queue (`MAX_QUEUE`), `422` for anything not accepted,
+with one of the [refusal reasons](#refusal-reasons) as `reason`.
 
 ```sh
 curl -s https://media.example.test/api/v1/jobs -H "Authorization: Bearer $TOKEN" \
