@@ -396,6 +396,7 @@ function card(job) {
   node(box, "h3", `${job.category_hint || "auto"} · ${job.provider} · ${stateLabel(job.state)}`);
   if (job.expected_size) {
     const progress = node(box, "progress");
+    progress.setAttribute("aria-label", "Downloaded");
     progress.max = job.expected_size;
     const done = job.state === "imported" ? job.expected_size : job.bytes_done;
     progress.value = done || 0;

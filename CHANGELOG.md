@@ -84,3 +84,4 @@ There are no released images yet.
   sign-in choices for the rest of the visit once an owner exists: after a setup, after the server refuses
   one (with a sentence saying why), or after any sign-in.
 - The page names failing health checks in plain words, each with its code ("network filter (egress)").
+- A download's progress bar has an accessible name ("Downloaded"); screen readers announced it without one.

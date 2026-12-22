@@ -176,6 +176,68 @@ async function until(condition) {
     await new Promise(resolve => setTimeout(resolve, 30));
   }
 }
+// Phone-width checks of what is on screen: nothing reaches past the screen's edges, every control has a
+// name and is reached by Tab in document order, and text has a contrast of at least 4.5:1 with what is
+// behind it (the WCAG AA level for normal text). Returns the problems found.
+async function audit(view) {
+  const issues = await js(`(() => {
+    // The emulated screen is 360 px; a mobile layout viewport widens to fit content that is too wide.
+    const issues = [], width = 360, scope = $("modal").open ? $("modal") : document.body;
+    const shown = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+    const say = (what, e) => issues.push(what + ": " + e.tagName.toLowerCase() + (e.id ? "#" + e.id : "") +
+      " " + JSON.stringify(e.textContent.trim().slice(0, 40)));
+    if (document.documentElement.scrollWidth > width) issues.push("the page scrolls sideways");
+    const rgb = text => (text.match(/[\\d.]+/g) || []).map(Number);
+    const luminance = ([r, g, b]) => [r, g, b].map(v => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
+      .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const behind = e => {
+      for (let at = e; at; at = at.parentElement) {
+        const [r, g, b, a = 1] = rgb(getComputedStyle(at).backgroundColor);
+        if (a > 0) return [r, g, b];
+      }
+      return [255, 255, 255];
+    };
+    for (const e of [scope, ...scope.querySelectorAll("*")]) {
+      if (!shown(e) || e.closest("[inert]")) continue;
+      const box = e.getBoundingClientRect();
+      if (box.right > width + 0.5 || box.left < -0.5) say("past the screen's edge", e);
+      const own = [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+      if (own && !e.disabled && !e.closest(":disabled")) {
+        const [fore, back] = [luminance(rgb(getComputedStyle(e).color)), luminance(behind(e))];
+        const ratio = (Math.max(fore, back) + 0.05) / (Math.min(fore, back) + 0.05);
+        if (ratio < 4.5) say("contrast " + ratio.toFixed(2), e);
+      }
+    }
+    return issues;
+  })()`);
+  // Names as the accessibility tree has them, for every control on screen.
+  const {nodes} = await send("Accessibility.getFullAXTree");
+  for (const item of nodes) {
+    const role = item.role?.value;
+    if (!item.ignored && ["textbox", "combobox", "spinbutton", "progressbar", "button", "checkbox", "slider"].includes(role)
+        && !item.name?.value?.trim())
+      issues.push(`no name: ${role}`);
+  }
+  // Tab through the screen: every enabled control on it is reached, in document order.
+  const controls = await js(`(() => { window.__marks = []; const scope = $("modal").open ? $("modal") : document.body;
+    return [...scope.querySelectorAll("button,input,select,textarea,a[href],[tabindex]:not([tabindex='-1'])")]
+      .filter(e => e.getClientRects().length && !e.disabled)
+      .map((e, n) => { e.dataset.audit = n; return n; }); })()`);
+  await js(`document.activeElement?.blur(); ($("modal").open ? $("modal") : document.body).focus?.()`);
+  const reached = [];
+  for (let n = 0; n < controls.length + 2; n++) {
+    for (const type of ["rawKeyDown", "keyUp"])
+      await send("Input.dispatchKeyEvent", {type, key:"Tab", code:"Tab", windowsVirtualKeyCode:9});
+    const at = await js(`document.activeElement?.dataset.audit ?? null`);
+    if (at !== null && !reached.includes(Number(at))) reached.push(Number(at));
+  }
+  // Tab may start anywhere on the screen; from there it must go round the controls in order.
+  const first = reached.indexOf(0);
+  const round = [...reached.slice(first), ...reached.slice(0, first)];
+  if (first < 0 || round.join() !== controls.join()) issues.push(`tab order ${reached} of ${controls}`);
+  await js(`document.querySelectorAll("[data-audit]").forEach(e => delete e.dataset.audit); document.activeElement?.blur()`);
+  return issues.map(issue => `${view}: ${issue}`);
+}
 const timer = setTimeout(() => browser.kill(), 25000);
 try {
   const {targetId} = await send("Target.createTarget", {url:"about:blank"});
@@ -185,6 +247,19 @@ try {
   await send("Fetch.enable");
   await send("Page.navigate", {url:origin+"/"});
   await until(`document.querySelector("#login")?.hidden === false`);
+  assert.deepEqual(await audit("login"), []);
+  // The audit itself finds a planted problem of each kind.
+  await js(`const planted = document.createElement("p"); planted.id = "planted"; planted.textContent = "x".repeat(80);
+    planted.className = "danger"; $("login").append(planted); planted.style.color = "#333"; planted.style.width = "500px";
+    $("login").append(document.createElement("progress"));
+    const early = document.createElement("button"); early.textContent = "early"; early.tabIndex = 1;
+    const hidden = document.createElement("button"); hidden.textContent = "unreachable"; hidden.tabIndex = -1;
+    $("secret").closest("label").before(early, hidden)`);
+  const planted = (await audit("planted")).map(issue => issue.replace(/ ".*/, "").replace(/(tab order).*/, "$1"));
+  assert.deepEqual(planted, ["planted: the page scrolls sideways", "planted: past the screen's edge: p#planted",
+    "planted: contrast 1.25: p#planted", "planted: no name: progressbar", "planted: tab order"]);
+  await js(`$("planted").remove(); $("login").querySelector("progress").remove();
+    [...$("login").querySelectorAll("button")].filter(b => ["early", "unreachable"].includes(b.textContent)).forEach(b => b.remove())`);
   await js(`$("access").value="setup"; $("secret").value="CANARY-password"; $("login").requestSubmit()`);
   await until(`$("notice").textContent.startsWith("Owner created")`);
   // Setup can only fail once an owner exists: the choice goes for the rest of the visit.
@@ -195,6 +270,7 @@ try {
   assert.equal(await js(`$("alert").textContent`),
     "Needs attention: network filter (egress), unknown-check. Downloads may wait until the owner fixes it.");
   assert.equal(await js(`document.querySelector("progress").value`), 510);
+  assert.deepEqual(await audit("queue with progress"), []);
   // Sizes: one function, unit by magnitude, a dash when the size is unknown.
   for (const [bytes, text] of [[0, "0 bytes"], [1, "1 byte"], [1023, "1023 bytes"], [1024, "1.0 KiB"],
       [1536, "1.5 KiB"], [1048575, "1.0 MiB"], [104857600, "100 MiB"], [734003200, "700 MiB"],
@@ -256,18 +332,21 @@ try {
   assert.deepEqual(await js(`[...$("filter").options].map(o => [o.value, o.textContent])`),
     [["", "Latest 100"], ...["review","quarantine","pending-selection","failed","downloading","imported"]
       .map(state => [state, labels[state][0]])]);
+  assert.deepEqual(await audit("queue"), []);
   jobList.splice(0, Infinity, ...queue);
   await js(`$("refresh").click()`);
   await until(`$("jobs").children.length === ${jobList.length}`);
   await js(`document.querySelector("#jobs button").click()`);
   await until(`$("modal").open`);
   assert.equal(await js(`$("detail").textContent.includes(${JSON.stringify(hostile)}) && !document.querySelector("img")`), true);
+  assert.deepEqual(await audit("inspect with title form"), []);
   assert.equal(await js(`$("detail").textContent.includes("5.5 GiB")`), true);
   assert.deepEqual(await js(`[$("detail").querySelector("h2").textContent, $("detail").querySelector("p[title]").title]`),
     ["Needs a check", "title"]);
   assert.ok((await js(`$("detail").textContent`)).includes("The title could not be read from the file name."));
   await js(`$("close").click(); [...document.querySelectorAll("#jobs button")].filter(b => b.textContent === "Inspect")[1].click()`);
   await until(`$("modal").open && $("detail").textContent.includes(".mp4")`);
+  assert.deepEqual(await audit("inspect"), []);
   assert.equal(await js(`!$("detail").querySelector("form") && $("detail").textContent.includes("Delete staged file")`), true);
   assert.equal(await js(`$("detail").textContent.includes("500 bytes")`), true);
   await js(`$("close").click(); document.querySelector("[data-tab=add]").click()`);
@@ -395,14 +474,17 @@ try {
     }
   };
   await hosted("owner");
+  assert.deepEqual(await audit("add"), []);
   await js(`document.querySelector("[data-tab=settings]").click()`);
   await until(`$("concurrent").value === "2"`);
+  assert.deepEqual(await audit("settings"), []);
   await js(`$("speed").value="40"; $("limits").requestSubmit()`);
   await until(`$("notice").textContent === "Limits saved."`);
   assert.equal(limits.max_download_mbps, 40);
   await js(`$("name").value="phone"; $("issue").requestSubmit()`);
   await until(`$("modal").open`);
   assert.equal(await js(`document.querySelector("code").textContent`), "CANARY-issued");
+  assert.deepEqual(await audit("token"), []);
   await js(`$("close").click()`);
   // Watch Later cleanup: list, cancel, then remove one file by explicit confirmation.
   const cleanup = part => requests.filter(r => r.url === `${origin}/api/v1/cleanup/${part}`);
@@ -437,11 +519,13 @@ try {
   assert.equal(await js(`$("owner").contains($("watch")) && $("watch").getClientRects().length > 0`), true);
   assert.equal(cleanup("items").length, 0);
   await listed();
+  assert.deepEqual(await audit("watch later"), []);
   assert.deepEqual(await js(`${articles}.map(a => a.querySelector("small")?.textContent ?? "")`),
     ["Can’t be removed: the inbox can’t tell whether someone is watching it.", "Someone is watching it now.",
      "Can’t be removed: the inbox can’t tell whether someone is watching it.", "", ""]);
   const [idle, lured] = watch.slice(3);
   await select(idle);
+  assert.deepEqual(await audit("remove"), []);
   await js(`$("close").click()`);
   await until(`!$("modal").open && !$("detail").children.length`);
   await new Promise(resolve => setTimeout(resolve, 200));
@@ -521,7 +605,7 @@ try {
   assert.ok(submissions().at(-1).postData.includes("CANARY-share"));
   assert.ok(requests.every(r => !r.url.includes("CANARY") && !r.postData?.includes("CANARY-stream")));
   assert.deepEqual(errors, []);
-  console.log(`360px Chromium: ${vectors.length} local stream checks, confirmation, hosted matches, share, roles, queue, Watch Later cleanup and expiry passed`);
+  console.log(`360px Chromium: ${vectors.length} local stream checks, confirmation, hosted matches, share, roles, queue, labels, controls, Watch Later cleanup, setup, expiry and 10 phone-width audits passed`);
 } finally {
   clearTimeout(timer);
   if (browser.exitCode === null && !browser.signalCode) {
