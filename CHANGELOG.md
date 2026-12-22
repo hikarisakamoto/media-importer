@@ -160,3 +160,16 @@ The first images are those of the release candidate `0.1.0-rc.1`.
 - Every request for the provider's file list (`POST /api/v1/torbox/matches` and `catalogue`) called the
   provider, so a page left open or a script could use up the provider's rate limit, which holds all
   provider downloads for at least a minute. One listing now answers every request for 30 seconds.
+- A download the inbox paused itself because a gate closed (the egress proof lapsed, or the staging
+  storage stopped being healthy) now starts again by itself once the egress gate, the storage and the
+  engine's readiness are all open again. Before, the next poll recorded it as `paused` like a pause a
+  person asked for, and it waited for someone to press Resume. Such a job is `paused` with the code
+  `paused-by-inbox` and a resume of the inbox's own pending in `jobs.control`; that resume takes the
+  path of a person's Resume. A person's Pause on it keeps it paused; Resume, Cancel and keep work as on
+  any paused job. A pause a person asked for, and every job already `paused` in an existing database, is
+  never resumed by the inbox. The page says "The inbox paused it because downloads could not run. It
+  resumes by itself." and offers Pause beside Resume and Cancel. The log says
+  `media-inbox: download paused (paused-by-inbox)` and `media-inbox: download resumed (paused-by-inbox)`.
+  The schema is unchanged. An image rolled back to `0.1.0-rc.1` treats such a job as a paused job whose
+  Resume is pending: it resumes it when the egress gate and the storage are open, and refuses Cancel
+  and keep with `409` until then.

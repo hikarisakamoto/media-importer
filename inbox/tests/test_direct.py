@@ -753,6 +753,25 @@ class Gates(Case):
         self.assertEqual(self.outcome(job), ("queued", None))
         self.assertEqual(self.origin.calls, [])
 
+    def test_a_download_paused_by_a_lapse_starts_again_with_no_request(self):
+        job = self.submit()
+        self.direct.tick()
+        (gid,) = self.rows
+        self.open = False
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.direct.tick()                       # the poll pauses the transfer
+            self.rpc.call.assert_called_with("forcePause", gid)
+            self.rows[gid]["status"] = "paused"
+            self.direct.tick()
+            self.assertEqual(self.outcome(job), ("paused", "paused-by-inbox"))
+            self.open = True
+            self.direct.tick()                       # the inbox's own resume removes the paused transfer
+            self.rpc.call.assert_called_with("forceRemove", gid)
+            del self.rows[gid]
+            self.direct.tick()                       # then the link is probed and sent again
+        self.assertEqual(self.outcome(job), ("downloading", None))
+        self.assertEqual([options["dir"] for _, options in self.sent], [f"/downloads/{job}"] * 2)
+
     def test_only_direct_jobs_without_pending_intent_are_taken(self):
         other = self.inputs.torbox(7, None, submitter="fixture")
         held = self.submit("https://files.example.org/held.mkv")

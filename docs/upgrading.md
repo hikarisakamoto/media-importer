@@ -57,3 +57,16 @@ links with the same key, and accepts the stored password, device tokens and sess
 
 The configuration does need a look: some settings are new or now used as given. See
 [Upgrading from an earlier private build](configuration.md#upgrading-from-an-earlier-private-build).
+
+## Downloads the inbox paused itself
+
+When a gate closes, the inbox pauses active downloads and later resumes them by itself (see
+[architecture](architecture.md#the-queue)). It tells its own pauses apart by the code `paused-by-inbox`
+together with a pending `resume` in `jobs.control`; nothing in the schema changes. A job that is already
+`paused` when you upgrade has neither, so the inbox treats it as a pause a person asked for and leaves
+it paused: press Resume for it as before.
+
+Rolling back to `0.1.0-rc.1` keeps working on the same database. That release reads a job the inbox
+paused itself as a paused job whose Resume is pending: it resumes it once the egress gate and the storage
+are open, and answers Cancel and keep with `409` until the resume has run. Its page shows the code as it
+is, and the code stays on the job after the resume; this release removes it at the job's next move.

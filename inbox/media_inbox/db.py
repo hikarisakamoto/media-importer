@@ -133,6 +133,9 @@ _CONTROLS = {
     "keep": {state: "review" for state in ("downloading", "paused", "link-expired", "failed")},
     "cancel": {state: "cancelled" for state in _NEXT if state != "organising"},
 }
+# The last_error_code of a download the engine poll paused itself because a gate closed (`Queue.hold`).
+# Such a job is `paused` with the inbox's own resume pending; a job that leaves `paused` drops the code.
+PAUSED_BY_INBOX = "paused-by-inbox"
 
 
 class SchemaVersionError(RuntimeError):
@@ -320,6 +323,8 @@ class Queue:
                 raise Conflict("Import busy or held")
         if target in {"cancelled", "imported", "review", "quarantine", "failed"}:
             changes["reserved_bytes"] = 0
+        if target != "paused" and changes.get("last_error_code", job["last_error_code"]) == PAUSED_BY_INBOX:
+            changes["last_error_code"] = None
         now = self.clock()
         changes.update(updated_at=now, state=target)
         changes.setdefault("next_attempt_at", None)
@@ -436,9 +441,17 @@ class Queue:
 
     def request_control(self, job_id, action):
         """Store a control for the engine poll. The same control again while it is pending is
-        already done; a different one is refused until the pending one is finished."""
+        already done; a different one is refused until the pending one is finished. On a job the
+        inbox paused itself (`held`), a person's control first withdraws the inbox's own resume, so
+        the job is theirs: Pause leaves it paused, the others then apply as to any paused job."""
         with self._write() as db:
             job = self._get(db, job_id)
+            if self.held(job) and action in _CONTROLS:
+                db.execute("UPDATE jobs SET control=NULL, last_error_code=NULL, updated_at=? WHERE id=?",
+                           (self.clock(), job_id))
+                if action == "pause":
+                    return
+                job = self._get(db, job_id)
             if action and job["control"] == action and job["dispatch_status"] != "unknown":
                 return
             self._ready(job)
@@ -451,6 +464,26 @@ class Queue:
                 raise Conflict("Recover placement first")
             db.execute("UPDATE jobs SET control=?, updated_at=? WHERE id=?",
                        (action, self.clock(), job_id))
+
+    @staticmethod
+    def held(job):
+        """True for a job the engine poll paused itself and will resume by itself (`hold`)."""
+        return (job["state"] == "paused" and job["control"] == "resume"
+                and job["last_error_code"] == PAUSED_BY_INBOX)
+
+    def hold(self, job_id, key):
+        """The engine poll paused the transfer `key` of a downloading job because a gate closed, and
+        the engine now shows it paused. The job moves to `paused` with a resume already requested in
+        the inbox's name and the code PAUSED_BY_INBOX. The engine poll carries that resume out as it
+        does a person's, once every gate is open again. A stored control is what a reader of the
+        database already treats as work the inbox still has to do, and an earlier release reads the
+        row as a paused job whose Resume is pending."""
+        with self._write() as db:
+            job = self._get(db, job_id)
+            self._ready(job)
+            if job["state"] != "downloading" or key is None or job["aria2_gid"] != key:
+                raise Conflict("No transfer")
+            self._move(db, job, "paused", control="resume", last_error_code=PAUSED_BY_INBOX)
 
     def finish_control(self, job_id, action):
         with self._write() as db:
