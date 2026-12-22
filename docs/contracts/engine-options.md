@@ -68,6 +68,10 @@ presence of `expected-size` is the test. `aria2.getVersion` cannot tell the two 
 A client can also confirm a single download after adding it: `aria2.getOption` with its GID returns the
 `expected-size` and `expected-etag` that were set on the patched engine, and neither key on a stock one.
 
+The engine image's own health probe, `aria2-health`, asks `aria2.getGlobalOption` and passes only when
+`expected-size` is listed; `engine/tests/test_image.sh` runs it against the built image and, as a negative
+control that must fail, against a running stock aria2.
+
 ## What a stock engine does
 
 A stock aria2 refuses the options on the command line: `aria2c --expected-size=1 --version` exits with code
@@ -79,6 +83,43 @@ Over JSON-RPC a stock aria2 accepts them silently. Measured: `aria2.addUri` with
 the download is created, and `aria2.getOption` for it lists neither option. Even `"expected-size": "-1"` is
 accepted. The guard is then simply absent. A client must therefore check for support before it relies on the
 guard, as described above; the answer to `addUri` proves nothing.
+
+## How the inbox relies on it
+
+The inbox (`inbox/media_inbox/rpc.py` and `aria2.py`) checks the engine at three points:
+
+- **Before any work towards a new download**, `aria2.getGlobalOption` must list `expected-size`. A positive
+  answer is reused for 60 seconds, so a dispatch does not pay a round trip for it while the health check keeps
+  it fresh; a negative or failed answer is never reused. While the answer is negative the driver holds new
+  work like a closed egress gate: the source is not probed, no `addUri` is sent, every job stays pending, and
+  the log gets `media-inbox: dispatch held (engine-unguarded)` once, then at most once an hour while it lasts.
+- **In the health check `aria2`**, the same call, asked afresh every time (the check runs every 30 seconds),
+  after `aria2.getVersion`. A negative answer fails the check, so `/healthz` answers `503` with the reason
+  `aria2` and the marker `inbox-aria2` appears.
+- **For each download.** Every option value is sent as a JSON string, with `"pause": "true"`, so the download
+  is created paused. `aria2.getOption` must then return the same `expected-size` (a decimal byte count above 0)
+  and, when one was sent, the same `expected-etag`; only then is the download started with `aria2.unpause`.
+  Otherwise it is removed unstarted with `aria2.forceRemove` (and `aria2.removeDownloadResult` should a result
+  remain), the attempt counts as failed, and the log gets `media-inbox: dispatch failed (download-unguarded)`.
+  If the reply to `addUri` or to the start is lost, the next poll finds the download paused under the job's
+  dispatch key, checks its `expected-size` again and starts or removes it the same way.
+
+An error answer to `addUri` also counts as a failed attempt, logged as
+`media-inbox: dispatch failed (engine-refused)`; after the usual eight attempts the job is `failed` with
+`retry-exhausted`. aria2 sends such an answer with HTTP status 400 and a JSON-RPC error object (read from
+aria2's `HttpServerBodyCommand.cc`; measured with `expected-size` `"-1"`). The inbox keeps neither its code
+nor its message. No answer at all is not counted: the dispatch key is looked up in the engine first, as
+before.
+
+Measured on a stock aria2 1.37.0: `aria2.forceRemove` on a paused download that never started removes it from
+every list at once, leaving no result to remove.
+
+`tests/integration/pair_test.sh` runs the inbox's own client, driver and health check against the built
+engine and against a stock aria2 on a Docker network with no route out. On the patched engine the probe
+passes, a download whose size and ETag match completes, and a size one byte off, a different ETag, an ETag
+without its quotes and a redirect to the right object are each refused with error code 1 and
+`Response outside reservation`. On the stock engine the probe fails, the health check is false, the driver
+sends no `addUri`, and the source sees no request.
 
 ## Versioning
 
