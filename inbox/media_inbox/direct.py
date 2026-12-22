@@ -93,7 +93,7 @@ class Direct:
 
     @staticmethod
     def matches(job):
-        return job["provider"] in {"direct", "volatile"}
+        return job["provider"] == "direct"
 
     def inspect(self, jid, url, method):
         def guarded_dns(host, port):

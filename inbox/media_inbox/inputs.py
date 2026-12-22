@@ -64,10 +64,8 @@ class Inputs:
         self.key = key
         self.policy = policy
 
-    def direct(self, url, *, submitter, volatile=False, admission=None):
+    def direct(self, url, *, submitter, admission=None):
         canonical = _direct(url, self.policy)
-        if volatile:
-            return self.queue.submit(canonical, submitter=submitter, provider="volatile", admission=admission)
         cipher = _cipher(self.key)
 
         def seal(job_id, digest):

@@ -322,10 +322,7 @@ class Resolve(Case):
         self.assertEqual(self.outcome(job), ("downloading", None))
         self.assertNotIn("header", self.sent[-1][1])
 
-    def test_lost_links(self):
-        stream = self.inputs.direct("https://files.example.org/once.mkv", submitter="fixture", volatile=True)
-        self.direct.tick()
-        self.assertEqual(self.outcome(stream), ("failed", "link-expired-resubmit"))   # nothing was stored
+    def test_lost_link_key(self):
         lost = self.submit("https://files.example.org/lost.mkv")
         self.inputs.key.unlink()
         self.direct.tick()
@@ -765,8 +762,9 @@ class Gates(Case):
         self.assertEqual(self.row(other)["state"], "queued")
         self.assertEqual(self.row(held)["control"], "cancel")
         self.assertEqual(self.origin.calls, [])
-        self.assertTrue(Direct.matches({"provider": "direct"}) and Direct.matches({"provider": "volatile"}))
-        self.assertFalse(Direct.matches({"provider": "torbox"}) or Direct.matches({"provider": None}))
+        self.assertTrue(Direct.matches({"provider": "direct"}))
+        for provider in ("torbox", None, "volatile"):
+            self.assertFalse(Direct.matches({"provider": provider}))
 
     def test_one_bad_source_does_not_block_the_next(self):
         bad = self.submit("https://files.example.org/bad.mkv", get_reply=Probe(404))

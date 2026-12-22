@@ -255,7 +255,7 @@ class Queue:
             if (not isinstance(public_ref, dict) or set(public_ref) not in ({"item"}, {"item", "file"})
                     or any(type(v) is not int or v < 0 for v in public_ref.values()) or seal is not None):
                 raise ValueError("Invalid provider reference")
-        elif provider not in (None, "direct", "volatile") or public_ref is not None:
+        elif provider not in (None, "direct") or public_ref is not None:
             raise ValueError("Invalid source")
         if (provider == "direct") != (seal is not None):
             raise ValueError("Invalid storage policy")

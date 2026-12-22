@@ -238,7 +238,7 @@ class Driver:
         reason = "missing" if not row else classify(row.get("errorCode"))
         if reason == "retry":
             self.queue.fail_attempt(jid)
-        elif reason == "recheck-source" and job["provider"] in {"direct", "volatile"}:
+        elif reason == "recheck-source" and job["provider"] == "direct":
             self.queue.recheck_direct(jid)
         elif reason == "recheck-source" and job["provider"] == "torbox":
             self.queue.fail_attempt(jid)

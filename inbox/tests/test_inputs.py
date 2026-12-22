@@ -62,14 +62,14 @@ class InputTests(unittest.TestCase):
         with self.assertRaises(Resubmit):
             self.inputs.recover(job)
 
-    def test_volatile_input_and_torbox_need_no_link_key(self):
-        self.key.unlink()
-        job = self.inputs.direct(self.url, submitter="fixture", volatile=True)
+    def test_provider_items_and_a_supplied_link_need_no_link_key(self):
+        job = self.inputs.direct(self.url, submitter="fixture")
         item = self.inputs.torbox(42, 0, submitter="fixture")
         self.queue.transition(job, "resolving")
         gid = self.queue.prepare_dispatch(job, 1024)
         self.queue.reconcile(job, gid, found=True)
         self.queue.transition(job, "link-expired")
+        self.key.unlink()
         restarted = Inputs(Queue(self.db), self.key)
         self.assertEqual(restarted.recover(item), {"item": 42, "file": 0})
         for supplied in (None, self.url + "2"):
@@ -78,7 +78,6 @@ class InputTests(unittest.TestCase):
         self.assertEqual(restarted.recover(job, supplied=self.url).reveal(), self.url)
         held = restarted.queue.get(job)
         self.assertEqual((held["state"], held["aria2_gid"], held["reserved_bytes"]), ("link-expired", gid, 1024))
-        self.assertIsNone(self.queue.get(job)["secret_ref"])
         with self.assertRaises(Resubmit):
             restarted.direct(self.url + "3", submitter="fixture")
 
