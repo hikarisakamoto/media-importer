@@ -98,3 +98,8 @@ There are no released images yet.
   the reason `placement-failed`, where it can be fixed, confirmed again or discarded. Storage faults
   still retry for as long as they last. The tries are counted from the job's events; nothing new is
   stored.
+- With `IMPORT_AUTO_ACCEPT=true`, a provider file whose label has brackets, a colon, an exclamation mark
+  or more than 120 characters keeps a recognisable title. The label is brought into the title alphabet
+  (other brackets become parentheses, a colon ` -`, other symbols spaces) and cut at a word boundary,
+  instead of being replaced by `Watch Later` and eight characters of the job id; that name is now used
+  only when nothing usable is left.

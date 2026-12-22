@@ -65,9 +65,12 @@ class ReviewTests(Fixture, unittest.TestCase):
         self.post("discard", token("media.mkv"), 200)
         self.assertEqual(self.q.get(self.jid)["state"], "cancelled")
 
-    def complete(self, *extras, unknown=False, name="media.mkv", category=None, **video):
+    def complete(self, *extras, unknown=False, name="media.mkv", category=None, label=None, **video):
         self.jid = self.q.submit("fixture " + name, submitter="owner")
         self.q.transition(self.jid, "resolving")
+        if label is not None:   # as the provider adapter records the catalogue's file label
+            with self.q._write() as db:
+                db.execute("UPDATE jobs SET provider='torbox', title_hint=? WHERE id=?", (label, self.jid))
         if category:
             with self.q._write() as db:
                 db.execute("UPDATE jobs SET category_hint=? WHERE id=?", (category, self.jid))
@@ -102,6 +105,23 @@ class ReviewTests(Fixture, unittest.TestCase):
         self.worker.tick()
         self.worker.tick()
         self.assertEqual(self.q.get(self.jid)["state"], "imported")
+        self.assertEqual([p.stem for p in self.temp.rglob("*.mkv")], ["Watch Later " + self.jid[-8:]])
+
+    def test_auto_keeps_a_recognisable_name_from_the_provider_label(self):
+        self.worker.auto = True
+        self.complete(label="Paper Lantern Harbor [2019] {Remux}: Director's Cut!")
+        self.worker.tick()
+        self.worker.tick()
+        self.assertEqual(self.q.get(self.jid)["state"], "imported")
+        title = "Paper Lantern Harbor (2019) (Remux) - Director's Cut"
+        self.assertEqual([str(p.relative_to(self.temp)) for p in self.temp.rglob("*.mkv")],
+                         [f"{title}/{title}.mkv"])
+
+    def test_auto_falls_back_when_nothing_of_the_label_is_left(self):
+        self.worker.auto = True
+        self.complete(label="[!!!] :: {???}")
+        self.worker.tick()
+        self.worker.tick()
         self.assertEqual([p.stem for p in self.temp.rglob("*.mkv")], ["Watch Later " + self.jid[-8:]])
 
     def test_auto_does_not_release_quarantine(self):
@@ -263,3 +283,59 @@ class ReviewTests(Fixture, unittest.TestCase):
         self.worker.tick()
         self.worker.tick()
         self.assertTrue((self.temp / "North Wind/Season 01/North Wind S01E02.mkv").exists())
+
+
+class Labels(unittest.TestCase):
+    """A provider's label becomes a title that every path rule accepts, or no title at all."""
+
+    HOSTILE = ["../../etc/passwd", "..", ".", "...", "/", "a/../b", "..\\..\\windows", "C:\\x", "~root",
+               "nul\x00byte", "esc\x1b[31mred\x07", "tab\tnew\nline\r", "\u202eevil\u200b\ufeffname",
+               "x" * 300, "word " * 80, "名" * 300, "e\u0301" * 200, " .hidden. ", "-rf --", "$(id) `id`",
+               "a\ud800b", "\uff0e\uff0e\uff0fetc", "Ｆｕｌｌ\u3000Ｗｉｄｔｈ", "", "   ", "()[]{}<>", "!!!"]
+
+    def test_examples(self):
+        from media_inbox.organise import _label
+        for text, title in (("Some.Movie.2010.1080p.BluRay.x264-GRP", "Some.Movie.2010.1080p.BluRay.x264-GRP"),
+                            ("Show [1080p] {WEB}", "Show (1080p) (WEB)"),
+                            ("Star Trek: The Motion Picture", "Star Trek - The Motion Picture"),
+                            ("Wow! Such Film?", "Wow Such Film"),
+                            ("../../etc/passwd", "etc passwd"),
+                            ("Amélie 東京物語 Ünïcödé", "Amélie 東京物語 Ünïcödé"),
+                            ("Ｆｕｌｌ\u3000Ｗｉｄｔｈ", "Full Width"),
+                            ("esc\x1b[31mred\x07", "esc (31mred"),
+                            ("word " * 80, " ".join(["word"] * 23) + " word"),
+                            ("x" * 300, "x" * 120)):
+            with self.subTest(text=text):
+                self.assertEqual(_label(text), title)
+        for empty in ("", "   ", "....", "()[]{}<>", "!!!", ":::", "\x00\x01", "\u200b", None, 42):
+            with self.subTest(empty=empty):
+                self.assertIsNone(_label(empty))
+
+    def test_every_title_passes_the_path_rules(self):
+        from media_inbox import inventory, naming, placement
+        from media_inbox.imports import File, _duplicate
+        from media_inbox.organise import _fix, _label, _targets
+        for text in self.HOSTILE + [c * 3 for c in map(chr, range(0, 0x3000, 7))]:
+            with self.subTest(text=text[:40]):
+                title = _label(text)
+                if title is None:
+                    continue
+                self.assertEqual(_fix({"title": title}), {"title": title})
+                self.assertTrue(1 <= len(title) <= 120 and len(title.encode()) <= 170)
+                self.assertNotIn("..", title)
+                self.assertFalse(set(title) & set("/\\:\x00"))
+                entry = inventory.Entry(("media.m2ts",), "media.m2ts", "video", None, 1, 1, 1)
+                plan = _targets([entry], {"title": title})
+                self.assertIsNone(plan.reason)
+                target = plan.paths["media.m2ts"]
+                self.assertEqual(target, f"{title}/{title}.m2ts")
+                placement._parts(target)
+                for part in target.split("/"):
+                    self.assertEqual(part, inventory.sanitise(part))
+                    self.assertLessEqual(len(part.encode()), naming.NAME_BYTES)
+                self.assertIsNone(_duplicate(_NoRows(), "job", [File("media.m2ts", target, "video", 1, "p", "d", 1, 1)]))
+
+
+class _NoRows:
+    def execute(self, *_):
+        return []

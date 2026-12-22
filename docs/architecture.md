@@ -131,7 +131,11 @@ written to the `events` table (job, time, from, to), and the API shows the last 
    only from an open file descriptor. Names are proposed with the `guessit` parser for the owner to confirm.
 6. **Review.** The job waits in `review` with a snapshot of the files' identities and digests. The owner
    confirms the proposed names or gives a title (and year, or season and episode). With
-   `IMPORT_AUTO_ACCEPT=true`, one validated video that is not a series is accepted without the form.
+   `IMPORT_AUTO_ACCEPT=true`, one validated video that is not a series is accepted without the form. Its
+   title is the provider's file label, brought into the title alphabet (other brackets become
+   parentheses, a colon ` -`, other symbols and control characters spaces) and cut to 120 characters at
+   a word boundary; when nothing usable is left, and for direct links, it is `Watch Later` and the last
+   eight characters of the job's id.
 7. **Place.** The confirmed plan is written to the `files` table first. Each file is then published under
    `/data/library/temporary/` by an exclusive hard link, or by a verified copy when the library is on
    another file system. An existing file is never replaced. The job ends `imported`.
