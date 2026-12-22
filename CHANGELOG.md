@@ -79,3 +79,7 @@ There are no released images yet.
   a `review` that was set aside before its files were checked (no reason). Such a review no longer offers
   Inspect, which the server always refused for it. `inbox/tests/test_page.py` compares the page's
   controls with what the server accepts in each state.
+- "Review Watch Later" says once, in plain words, that files cannot be removed while the inbox cannot tell
+  whether someone is watching them, instead of a removal notice under every file. "First setup" leaves the
+  sign-in choices for the rest of the visit once an owner exists: after a setup, after the server refuses
+  one (with a sentence saying why), or after any sign-in.

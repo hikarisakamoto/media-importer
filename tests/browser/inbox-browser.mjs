@@ -38,7 +38,7 @@ const browser = spawn(binary, ["--headless", "--no-first-run", "--disable-backgr
   {stdio:["ignore","ignore","ignore","pipe","pipe"]});
 let serial = 0, pending = "", sessionId;
 const calls = new Map(), requests = [], errors = [];
-let jobStatus = 201, jobReply = {};
+let jobStatus = 201, jobReply = {}, setupStatus = 201;
 function send(method, params = {}) {
   const id = ++serial;
   return new Promise((resolve, reject) => {
@@ -110,7 +110,10 @@ async function fixture({requestId, request}) {
         if (!name || request.method !== "POST" || request.hasPostData) errors.push("unsafe match lookup");
         data = {limited:true, files:matchFiles};
         break;
-      case "/api/v1/setup": responseCode = 201; break;
+      case "/api/v1/setup":
+        responseCode = setupStatus;
+        if (setupStatus !== 201) data = {error:"account-request-denied"};
+        break;
       case "/api/v1/login": name = JSON.parse(request.postData).token ? "phone" : "owner"; break;
       case "/api/v1/logout": name = undefined; responseCode = 204; break;
       case "/api/v1/jobs":
@@ -184,6 +187,9 @@ try {
   await until(`document.querySelector("#login")?.hidden === false`);
   await js(`$("access").value="setup"; $("secret").value="CANARY-password"; $("login").requestSubmit()`);
   await until(`$("notice").textContent.startsWith("Owner created")`);
+  // Setup can only fail once an owner exists: the choice goes for the rest of the visit.
+  const setupOffered = `[...$("access").options].some(o => o.value === "setup")`;
+  assert.deepEqual(await js(`[${setupOffered}, $("access").value]`), [false, "password"]);
   await js(`$("secret").value="CANARY-password"; $("login").requestSubmit()`);
   await until(`$("alert").textContent.includes("egress")`);
   assert.equal(await js(`document.querySelector("progress").value`), 510);
@@ -429,6 +435,9 @@ try {
   assert.equal(await js(`$("owner").contains($("watch")) && $("watch").getClientRects().length > 0`), true);
   assert.equal(cleanup("items").length, 0);
   await listed();
+  assert.deepEqual(await js(`${articles}.map(a => a.querySelector("small")?.textContent ?? "")`),
+    ["Can’t be removed: the inbox can’t tell whether someone is watching it.", "Someone is watching it now.",
+     "Can’t be removed: the inbox can’t tell whether someone is watching it.", "", ""]);
   const [idle, lured] = watch.slice(3);
   await select(idle);
   await js(`$("close").click()`);
@@ -446,9 +455,22 @@ try {
   await listed();
   assert.equal(await js(`$("detail").textContent.includes("Remove file") || !!document.querySelector("img")`), false);
   assert.equal(cleanup("select").length, 2);
+  // As the server answers today, playback is unknown for every file: one plain sentence, no removal controls.
+  const known = watch;
+  watch = known.map(item => ({...item, active:null, played:null}));
+  await js(`$("close").click()`);
+  await listed();
+  assert.equal(await js(`$("detail").querySelectorAll("button").length`), 0);
+  assert.deepEqual(await js(`[...$("detail").children].filter(e => e.tagName === "P").map(p => p.textContent)`),
+    ["Files can’t be removed here yet: the inbox can’t tell whether someone is watching them. They stay in Watch Later."]);
+  assert.equal(await js(`$("detail").querySelectorAll("article p, article small").length`), 0);
+  watch = known;
+  await js(`$("close").click()`);
+  await listed();
   const ownerCleanup = requests.filter(r => r.url.includes("/cleanup/")).length;
   await js(`$("close").click(); $("logout").click()`);
   await until(`!$("login").hidden`);
+  assert.equal(await js(setupOffered), false);
   await js(`$("access").value="token"; $("secret").value="CANARY-device"; $("login").requestSubmit()`);
   await until(`$("jobs").children.length === ${jobList.length}`);
   assert.equal(await js(`$("owner").hidden && !$("jobs").textContent.includes("Inspect")`), true);
@@ -476,6 +498,17 @@ try {
   const count = submissions().length;
   await send("Page.navigate", {url:origin+"/share"});
   await until(`typeof shared !== "undefined" && shared.includes("CANARY-share") && !$("login").hidden`);
+  // A fresh visit offers setup again; the server's refusal says why in plain words and removes the choice.
+  for (const [status, message] of [[409, "The owner already exists. Sign in with the owner password."],
+      [403, "First setup is not open here. Sign in with the owner password or a device token."]]) {
+    setupStatus = status;
+    // The first round uses the page's own choice; the second puts it back as a new visit would.
+    if (!await js(setupOffered)) await js(`$("access").add(new Option("First setup", "setup"))`);
+    await js(`$("access").value="setup";
+      $("secret").value="CANARY-password"; $("notice").textContent=""; $("login").requestSubmit()`);
+    await until(`$("notice").textContent === ${JSON.stringify(message)}`);
+    assert.deepEqual(await js(`[${setupOffered}, $("access").value, $("login").hidden]`), [false, "password", false]);
+  }
   await js(`$("access").value="token"; $("secret").value="CANARY-device"; $("login").requestSubmit()`);
   await until(`$("paste").value.includes("CANARY-share") && !$("add").hidden`);
   assert.equal(submissions().length, count);

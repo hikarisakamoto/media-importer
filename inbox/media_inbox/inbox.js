@@ -170,7 +170,15 @@ function reset() {
   $("login").hidden = false;
   source();
 }
-class Failure extends Error {}
+// The server says nothing about setup before it is tried. Once an owner exists (a setup succeeded, was
+// refused, or someone signed in) the choice can only fail, so it goes for the rest of the visit.
+function closeSetup() {
+  $("access").querySelector("option[value=setup]")?.remove();
+  $("access").value = "password";
+}
+class Failure extends Error {
+  constructor(message, status = 0) { super(message); this.status = status; }
+}
 async function api(path, body, method = body === undefined ? "GET" : "POST") {
   const stamp = generation;
   const response = await fetch("/api/v1/" + path, {
@@ -190,7 +198,8 @@ async function api(path, body, method = body === undefined ? "GET" : "POST") {
       409:path.startsWith("cleanup/") ? "Removal blocked. Check playback and select the file again." :
         data.duplicate_of ? "Already queued." : "State changed or name already used. Refresh.",
       422:"Unsupported input. Check the source or title.", 429:"Too many requests. Try later."
-    })[response.status] || "Service unavailable. Refresh before retrying.") + (code ? ` (${code})` : ""));
+    })[response.status] || "Service unavailable. Refresh before retrying.") + (code ? ` (${code})` : ""),
+      response.status);
   }
   return data;
 }
@@ -449,13 +458,20 @@ bind($("watch"), "click", async () => {
   const panel = $("detail");
   panel.replaceChildren();
   node(panel, "h2", "Watch Later");
-  node(panel, "p", items.length ? "Played files stay until you remove them." : "No temporary imports.");
+  // The server removes a file only when it knows nobody is watching it (active is false). When it cannot
+  // tell for any file, say so once instead of under every file.
+  const blind = items.length > 0 && items.every(item => typeof item.active !== "boolean");
+  node(panel, "p", !items.length ? "No Watch Later files to review." : blind ?
+    "Files can’t be removed here yet: the inbox can’t tell whether someone is watching them. They stay in Watch Later." :
+    "Played files stay until you remove them.");
   for (const item of items) {
     const box = node(panel, "article");
     node(box, "h3", item.relative);
-    node(box, "p", item.played === true ? "Played" : item.played === false ? "Not played" : "Watch history unavailable");
+    if (typeof item.played === "boolean") node(box, "p", item.played ? "Played" : "Not played");
+    else if (!blind) node(box, "p", "Can’t tell whether it was played.");
     if (item.active !== false) {
-      node(box, "small", item.active === true ? "Playback in progress" : "Removal unavailable: cannot check playback.");
+      if (!blind) node(box, "small", item.active === true ? "Someone is watching it now." :
+        "Can’t be removed: the inbox can’t tell whether someone is watching it.");
       continue;
     }
     button(box, "Select for removal", async () => {
@@ -524,12 +540,19 @@ bind($("login"), "submit", async () => {
   const secret = $("secret").value;
   $("secret").value = "";
   if (field === "setup") {
-    await api("setup", {password:secret});
-    $("access").value = "password";
+    try { await api("setup", {password:secret}); }
+    catch (error) {
+      if (!(error instanceof Failure) || ![403, 409].includes(error.status)) throw error;
+      closeSetup();
+      throw new Failure(error.status === 409 ? "The owner already exists. Sign in with the owner password." :
+        "First setup is not open here. Sign in with the owner password or a device token.");
+    }
+    closeSetup();
     tell("Owner created. Sign in now.");
     return;
   }
   await api("login", {[field]:secret});
+  closeSetup();
   await start();
 });
 bind($("logout"), "click", async () => { await api("logout", null); reset(); });
