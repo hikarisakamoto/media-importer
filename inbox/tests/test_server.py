@@ -345,6 +345,22 @@ class JobTests(unittest.TestCase):
                 self.api.auth = Mock(authorize=Mock(side_effect=Denied(status)))
                 self.assertEqual(self.api.handle(self.device, "GET", "/api/v1/jobs"), (status, {"error": error}))
 
+    def test_a_pending_control_sent_again_is_accepted_once(self):
+        ident = self.post(dict(url=URL))[1]["id"]
+        self.queue.transition(ident, "resolving")
+        self.queue.reject_source(ident, "object-missing")   # failed: retry, keep and cancel all apply
+        route = f"/api/v1/jobs/{ident}/"
+        self.assertEqual(self.api.handle(self.device, "POST", route + "cancel"),
+                         (202, {"id": ident, "control": "cancel"}))
+        stored = dict(self.queue.get(ident))
+        self.assertEqual(self.api.handle(self.device, "POST", route + "cancel"),
+                         (202, {"id": ident, "control": "cancel"}))
+        self.assertEqual(dict(self.queue.get(ident)), stored)
+        for other in ("cancel?keep=1", "retry"):
+            self.assertEqual(self.api.handle(self.device, "POST", route + other),
+                             (409, {"error": "invalid-state"}))
+        self.assertEqual(self.queue.get(ident)["control"], "cancel")
+
     def test_owner_limits(self):
         rpc = Mock()
         rpc.call.return_value = "OK"

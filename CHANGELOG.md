@@ -79,3 +79,6 @@ There are no released images yet.
 - A refusal raised inside a job route with a status the route wrapper had no word for would have closed
   the connection without a reply. It now answers that status with `{"error":"denied"}`. No route
   raises such a refusal today.
+- Sending the same pause, resume, retry or cancel again while it is still pending is answered `202` and
+  stores nothing new. Before, the repeat was refused with `409 invalid-state`, although the first request
+  was stored and still carried out. A different control over a pending one is still `409`.

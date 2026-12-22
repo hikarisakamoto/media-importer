@@ -406,8 +406,12 @@ class Queue:
                               updated_at=? WHERE id=?""", (self.clock(), job_id))
 
     def request_control(self, job_id, action):
+        """Store a control for the engine poll. The same control again while it is pending is
+        already done; a different one is refused until the pending one is finished."""
         with self._write() as db:
             job = self._get(db, job_id)
+            if action and job["control"] == action and job["dispatch_status"] != "unknown":
+                return
             self._ready(job)
             if job["state"] not in _CONTROLS.get(action, {}):
                 raise Conflict("Invalid control")

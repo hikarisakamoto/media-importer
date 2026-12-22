@@ -123,6 +123,25 @@ os._exit(24)
         self.assertEqual(q.get(job)["reserved_bytes"], 0)
         self.assertNotEqual(job, self.submit())
 
+    def test_a_pending_control_repeated_is_already_done(self):
+        q = self.queue
+        job = self.submit()
+        q.transition(job, "resolving")
+        q.reconcile(job, q.prepare_dispatch(job, 123), found=True)
+        q.request_control(job, "pause")
+        stored = q.get(job)
+        self.now += 5
+        q.request_control(job, "pause")      # the same request again: accepted, nothing new stored
+        self.assertEqual(dict(q.get(job)), dict(stored))
+        for other in ("cancel", "keep", "resume"):
+            with self.subTest(other=other), self.assertRaises(Conflict):
+                q.request_control(job, other)
+        self.assertEqual(q.get(job)["control"], "pause")
+        q.finish_control(job, "pause")
+        self.assertEqual((q.get(job)["state"], q.get(job)["control"]), ("paused", None))
+        with self.assertRaises(Conflict):
+            q.request_control(job, "pause")  # finished: judged by the job's state again
+
     def test_retry_backoff_cap_and_manual_retry(self):
         job = self.submit()
         q = self.queue
