@@ -149,7 +149,8 @@ class Golden(unittest.TestCase):
         self.assertTrue(hold["paused"])
         self.assertFalse(hold["migration"])
         self.assertIsNotNone(hold["active"])           # the golden job in organising
-        provider = TorBox(self.inputs, SimpleNamespace(gate=lambda *_: True), SimpleNamespace(torbox_auth="bearer"))
+        provider = TorBox(self.inputs, SimpleNamespace(gate=lambda *_: True), SimpleNamespace(torbox_auth="query"),
+                          relay=SimpleNamespace())
         self.now = GOLDEN["provider_retry_until"] - 1
         with self.assertRaises(Held):
             provider._allowed(None)

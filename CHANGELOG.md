@@ -26,9 +26,42 @@ There are no released images yet.
   `MEDIA_INBOX_IMAGE_TESTS=1`. The image carries OCI labels; `version`, `revision`, `source` and
   `licenses` come from build arguments.
 
+### Removed
+
+- `TORBOX_AUTH=bearer`. No transport existed for it, so the service refused to start with it. It is now
+  refused when the settings are read, and `--check-config` names it. Use `query` or `disabled`.
+- `JELLYFIN_NOTIFY`. Only `false` let the service start, and nothing read it. The key is now ignored like
+  any other variable the inbox does not read, so an env file that still sets it keeps working; delete
+  the line when convenient.
+- The provider's web downloads: the "TorBox web download" choice on the page and `"kind":"webdl"` in a
+  submission. The provider transport fetches torrent items only, so every such job failed. A submission
+  that asks for one is now refused with `422`. Web-download jobs already in a database stay listed and can
+  be cancelled; a retry fails them again without asking the provider.
+- Credential profiles. The service never loaded any, so they could only be refused. The client's
+  `-a`/`--auth-profile` option is gone, and a submission that carries an `auth_profile` field, even an
+  empty one, is refused with `422` like any other unexpected field. The `auth_profiles` and `tmdb`
+  sections of the providers file are ignored whatever they hold, so an existing file keeps loading;
+  delete them when convenient. The database column `jobs.auth_profile` stays and is no longer written
+  or read by the worker.
+- The routes `POST /api/v1/torbox/lookup` and `POST /api/v1/torbox/create`. They always answered `503`:
+  the service never creates or looks up items at the provider. They now answer `400` like any other
+  unknown provider route. The tables `provider_creates` and `provider_consent` stay in the schema, unused.
+
 ### Added
 
 - Documentation: architecture, invariants, HTTP interface, configuration, share targets and contracts in
   `docs/`, and a Compose example in `examples/compose/`.
 - Continuous integration for public copies of the repository: unit and client tests, both image builds
-  and a check of the tracked files.
+  and a check of the tracked files. Its steps run with `pipefail`, so a failing test fails its step.
+- The state read contract, version 1 (`docs/contracts/state-read.md` and `state-read.v1.json`), for
+  programs that read the inbox's database or publish its nightly copy while it is stopped. It reserves the
+  temporary-name prefix `.external-` for such writers. `inbox/tests/test_state_contract.py` checks it
+  against the code.
+- `docs/upgrading.md`, and a test that this code opens a schema-7 database written by the earlier build
+  without changing it (`inbox/tests/test_schema_v7.py`, from an SQL dump of synthetic data).
+- A release workflow: a pushed tag `vX.Y.Z` (or `vX.Y.Z-rc.N`, a pre-release) builds both images for
+  linux/amd64, pushes them to the GitHub container registry under the exact version with a build
+  provenance attestation and a bill of materials each, and creates a release with the image digests, the
+  client archive, the engine's corresponding source, the contracts and the database schema. See
+  `docs/releasing.md`. No release has been made yet.
+- Weekly Dependabot updates for the workflows' GitHub Actions.

@@ -24,7 +24,7 @@ type Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
 # Headers that may follow a request to another origin; everything else (Authorization,
-# Cookie, credential-profile headers) stays with the origin it was bound to.
+# Cookie and any other credential header) stays with the origin it was bound to.
 PORTABLE_HEADERS = frozenset({"accept", "range", "user-agent"})
 # Names that never resolve publicly; rejected before any DNS query.
 SPECIAL_SUFFIXES = ("localhost", "localdomain", "local", "internal", "lan", "home", "arpa",
@@ -261,14 +261,3 @@ def connection(vetted: Vetted, timeout: float = 15.0) -> http.client.HTTPConnect
         conn = http.client.HTTPConnection(d.host, d.port, timeout=timeout)
     conn._create_connection = _pinned_connect(vetted.addresses)
     return conn
-
-
-def head_request(vetted: Vetted, headers: Mapping[str, str]) -> Reply:
-    """Default Requester: a HEAD probe over a pinned connection, no automatic redirects."""
-    conn = connection(vetted)
-    try:
-        conn.request("HEAD", vetted.destination.target, headers=dict(headers))
-        response = conn.getresponse()
-        return Reply(response.status, response.getheader("Location"))
-    finally:
-        conn.close()

@@ -116,8 +116,8 @@ def _identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink
 
 
-def validate(fd: int, entry: Entry, *, expected_size=None, md5=None, sha256=None,
-             category="video", largest_size=0, timeout=60) -> Validation:
+def validate(fd: int, entry: Entry, *, expected_size=None, category="video", largest_size=0,
+             timeout=60) -> Validation:
     """Caller owns an exclusively used read descriptor from a safe, completed job.
 
     A reason holds the input for review. The timeout covers all ffprobe calls
@@ -136,23 +136,17 @@ def validate(fd: int, entry: Entry, *, expected_size=None, md5=None, sha256=None
             return Validation("size")
         if info.st_size * 20 < largest_size or (largest_size > 2 * 1024**3 and info.st_size < 300 * 1024**2):
             return Validation("sample")
-        hashes = {"sha256": hashlib.sha256()}
-        if md5 is not None:
-            hashes["md5"] = hashlib.md5(usedforsecurity=False)
+        digest = hashlib.sha256()
         offset = 0
         while offset < info.st_size:
             chunk = os.pread(fd, min(1024**2, info.st_size - offset), offset)
             if not chunk:
                 return Validation("changed")
-            for value in hashes.values():
-                value.update(chunk)
+            digest.update(chunk)
             offset += len(chunk)
-        for name, expected in (("md5", md5), ("sha256", sha256)):
-            if expected is not None and hashes[name].hexdigest() != expected.lower():
-                return Validation(name)
         position = os.lseek(fd, 0, os.SEEK_CUR)
         try:
-            result = _check(fd, entry, category, timeout, hashes["sha256"].hexdigest())
+            result = _check(fd, entry, category, timeout, digest.hexdigest())
         finally:
             os.lseek(fd, position, os.SEEK_SET)
         if _identity(os.fstat(fd)) != _identity(info):

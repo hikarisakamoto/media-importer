@@ -37,6 +37,7 @@ python3 -B cli/test_media.py
 node tests/js/test-stream.mjs
 (cd tests/reference && python3 -B -m unittest test_stream_fields)
 (cd tests/integration && python3 -B -m unittest test_stub_provider)
+python3 -B -m unittest discover -s scripts
 docker build inbox/
 ```
 

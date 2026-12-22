@@ -141,7 +141,7 @@ agree.
 **Example.** With `TORBOX_SPLITS=3` and one transfer already active, the next transfer gets one
 connection; with two active, it waits.
 
-**Test.** `inbox/tests/test_torbox.py` (`test_relay_mode_caps_connections_over_all_engine_rows`). No test
+**Test.** `inbox/tests/test_torbox.py` (`test_relay_caps_connections_over_all_engine_rows`). No test
 checks that the four places agree.
 
 ## 10. One folder, two names

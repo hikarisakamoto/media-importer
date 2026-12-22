@@ -91,13 +91,12 @@ class LoadTests(FileTestCase):
         loaded = providers.load(self.path)
         self.assertEqual(loaded.require_torbox().api_key.reveal(), KEY_A)
         self.assertEqual(loaded.require_torbox().headers(), {"Authorization": f"Bearer {KEY_A}"})
-        profile = loaded.profiles[0]
-        self.assertEqual((profile.name, profile.host, profile.header), ("synthetic-dav", "dav.example.net",
-                                                                         "Authorization"))
+        self.assertEqual([field.name for field in dataclasses.fields(loaded)], ["torbox"])
         text = repr(loaded) + str(loaded) + f"{loaded}"
         for value in (KEY_A, BASIC, TMDB):
             self.assertNotIn(value, text)
-        self.assertNotIn(TMDB, repr(vars(providers)))  # tmdb is accepted but never kept
+        for value in (BASIC, TMDB):
+            self.assertNotIn(value, repr(vars(providers)))  # retired sections are accepted but never kept
         with self.assertRaises(TypeError):
             dataclasses.asdict(loaded)                 # deep copy would expose the value
         with self.assertRaises(TypeError):
@@ -157,28 +156,7 @@ class ParseErrorTests(FileTestCase):
             ('[torbox]\napi_key = "SYNTHETIC-KEY-é-000000000"\n', "torbox.api_key"),
             (f'[torbox]\napi_key = "{KEY_A}"\nextra = "{KEY_B}"\n', "torbox"),
             ('torbox = "x"\n', "torbox"),
-            ('auth_profiles = "x"\n', "auth_profiles"),
-            (f'[[auth_profiles]]\nname = "a"\nhost = "dav.example.net"\nheader = "X-A: {KEY_A}"\nextra = 1\n',
-             "auth_profiles[0]"),
-            (f'[[auth_profiles]]\nname = "a b"\nhost = "dav.example.net"\nheader = "X-A: {KEY_A}"\n',
-             "auth_profiles[0].name"),
-            (f'[[auth_profiles]]\nname = "a"\nhost = "*.example.net"\nheader = "X-A: {KEY_A}"\n',
-             "auth_profiles[0].host"),
-            (f'[[auth_profiles]]\nname = "a"\nhost = "dav.example.net:8443"\nheader = "X-A: {KEY_A}"\n',
-             "auth_profiles[0].host"),
-            (f'[[auth_profiles]]\nname = "a"\nhost = "10.0.0.9"\nheader = "X-A: {KEY_A}"\n',
-             "auth_profiles[0].host"),
-            (f'[[auth_profiles]]\nname = "a"\nhost = "dav.example.net"\nheader = "X-A {KEY_A}"\n',
-             "auth_profiles[0].header"),
-            (f'[[auth_profiles]]\nname = "a"\nhost = "dav.example.net"\nheader = "Host: {KEY_A}"\n',
-             "auth_profiles[0].header"),
-            (f'[[auth_profiles]]\nname = "a"\nhost = "dav.example.net"\nheader = "X-A: {KEY_A}\\r\\nX-B: 1"\n',
-             "auth_profiles[0].header"),
-            ('[[auth_profiles]]\nname = "a"\nhost = "dav.example.net"\nheader = "Authorization: <BASE64>"\n',
-             "auth_profiles[0].header"),
-            (f'[[auth_profiles]]\nname = "a"\nhost = "dav.example.net"\nheader = "X-A: {KEY_A}"\n'
-             f'[[auth_profiles]]\nname = "a"\nhost = "files.example.net"\nheader = "X-A: {KEY_B}"\n',
-             "auth_profiles.name"),
+            (f'[auth_profile]\nheader = "X-A: {KEY_A}"\n', "providers:unknown-section"),
         ]
         for text, code in cases:
             with self.subTest(code=code, text=text[:40]):
@@ -186,27 +164,18 @@ class ParseErrorTests(FileTestCase):
                 self.assertCode(code, providers.load, self.path)
 
 
-class UseTests(FileTestCase):
-    def test_profile_header_only_for_its_host(self):
-        self.write(VALID)
-        loaded = providers.load(self.path)
-        self.assertEqual(loaded.headers_for("DAV.example.net.", "synthetic-dav"), {"Authorization": BASIC})
-        for host in ("evil.example.net", "dav.example.net.evil.test", "example.net"):
-            with self.subTest(host=host):
-                self.assertCode("auth_profiles.host", loaded.headers_for, host, "synthetic-dav")
-        self.assertCode("auth_profiles.name", loaded.headers_for, "dav.example.net", "other")
-
-    def test_redact_provider_messages(self):
-        key = "SYNTHETIC+KEY/WITH=SPECIALS-000"
-        self.write(f'[torbox]\napi_key = "{key}"\n[[auth_profiles]]\nname = "a"\nhost = "dav.example.net"\n'
-                   f'header = "Authorization: {BASIC}"\n')
-        loaded = providers.load(self.path)
-        message = (f"401 for https://api.torbox.example/v1/x?token={key} and "
-                   f"token=SYNTHETIC%2BKEY%2FWITH%3DSPECIALS-000 with {BASIC}")
-        redacted = loaded.redact(message)
-        for value in (key, "SYNTHETIC%2BKEY%2FWITH%3DSPECIALS-000", BASIC):
-            self.assertNotIn(value, redacted)
-        self.assertEqual(redacted.count(providers.REDACTED), 3)
+    def test_retired_sections_load_whatever_they_hold(self):
+        # tmdb and auth_profiles are no longer read. A file written for an earlier build keeps
+        # loading, whatever those sections hold, and none of it is kept.
+        for retired in ('auth_profiles = "x"\n', "tmdb = 7\n",
+                        f'[[auth_profiles]]\nname = "a b"\nhost = "10.0.0.9"\nheader = "Host: {KEY_B}"\n'
+                        f'[[auth_profiles]]\nname = "a b"\n',
+                        f'[tmdb]\napi_read_token = "{TMDB}"\nextra = 1\n'):
+            with self.subTest(retired=retired[:40]):
+                self.write(retired + f'[torbox]\napi_key = "{KEY_A}"\n')
+                loaded = providers.load(self.path)
+                self.assertEqual(loaded, providers.Providers(loaded.torbox))
+                self.assertEqual(loaded.require_torbox().api_key.reveal(), KEY_A)
 
 
 class RotationTests(FileTestCase):

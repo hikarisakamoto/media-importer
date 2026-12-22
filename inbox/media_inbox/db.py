@@ -91,7 +91,6 @@ class Admission:
     per_hour: int
     category: str
     title: str | None
-    profile: str | None
     canary: bool = False
 
     def check(self, db, submitter, now):
@@ -253,11 +252,10 @@ class Queue:
                admission=None):
         """Only numeric TorBox references may be stored in the clear."""
         if provider == "torbox":
-            if (not isinstance(public_ref, dict) or set(public_ref) - {"webdl"} not in ({"item"}, {"item", "file"})
-                    or public_ref.get("webdl", 1) != 1
+            if (not isinstance(public_ref, dict) or set(public_ref) not in ({"item"}, {"item", "file"})
                     or any(type(v) is not int or v < 0 for v in public_ref.values()) or seal is not None):
                 raise ValueError("Invalid provider reference")
-        elif provider not in (None, "direct", "volatile") or public_ref is not None:
+        elif provider not in (None, "direct") or public_ref is not None:
             raise ValueError("Invalid source")
         if (provider == "direct") != (seal is not None):
             raise ValueError("Invalid storage policy")
@@ -290,8 +288,8 @@ class Queue:
             """, (job_id, now, now, submitter, digest, provider, handle, provider,
                   None if public_ref is None else json.dumps(public_ref, allow_nan=False)))
             if admission:
-                db.execute("UPDATE jobs SET category_hint=?, title_hint=?, auth_profile=? WHERE id=?",
-                           (admission.category, admission.title, admission.profile, job_id))
+                db.execute("UPDATE jobs SET category_hint=?, title_hint=? WHERE id=?",
+                           (admission.category, admission.title, job_id))
             db.execute("INSERT INTO events(job_id,at,to_state) VALUES(?,?,'queued')", (job_id, now))
             return job_id
 
@@ -364,7 +362,7 @@ class Queue:
             self._ready(job)
             if job["state"] != "resolving" or code not in {
                     "link-expired-resubmit", "object-missing", "source-unavailable",
-                    "invalid-response", "unsafe-source", "profile-unsupported",
+                    "invalid-response", "unsafe-source",
                     "provider-denied", "provider-key-exposed", "provider-unavailable"}:
                 raise Conflict("Invalid source failure")
             self._move(db, job, "failed", last_error_code=code)

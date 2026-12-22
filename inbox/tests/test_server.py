@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -14,7 +15,7 @@ from media_inbox.auth import Auth, COOKIE, Request
 from media_inbox.db import Conflict, Queue
 from media_inbox.limits import Limits
 from media_inbox.inputs import Inputs
-from media_inbox.providers import AuthProfile, Providers, Secret, TorBox
+from media_inbox.providers import Providers, Secret, TorBox
 from media_inbox.server import JobHandler, Jobs
 
 
@@ -36,8 +37,7 @@ class JobTests(unittest.TestCase):
         cookie = self.auth.login(Request(ORIGIN), password=password).split(";")[0].split("=")[1]
         self.owner = Request(ORIGIN, cookie=cookie)
         self.device = Request(bearer=self.auth.issue(self.owner, "phone"))
-        profile = AuthProfile("files", "files.example.org", "Authorization", Secret("CANARY"))
-        self.api = Jobs(self.auth, Inputs(self.queue, key), Providers(TorBox(Secret("CANARY")), (profile,)),
+        self.api = Jobs(self.auth, Inputs(self.queue, key), Providers(TorBox(Secret("CANARY"))),
                         SimpleNamespace(max_queue=100, submissions_per_hour=60),
                         resolve=lambda *_: ["1.1.1.1"])
 
@@ -191,15 +191,50 @@ class JobTests(unittest.TestCase):
                       {"url": "https://torbox.app/dashboard/torrents/42/0"},
                       {"source": {"type": "torbox", "item": 42, "file": 0}}):
             self.assertEqual(self.post(alias), (409, {"duplicate_of": result["id"]}))
-        self.assertEqual(self.post({"url": "torbox:42/0", "auth_profile": "files"})[0], 422)
 
-    def test_remote_consent_owner_only(self):
+    def test_only_torrent_items_are_accepted_and_stored_web_downloads_stay_readable(self):
+        refused = (422, {"error": "unsupported", "reason": "invalid-input"})
+        for kind in ("webdl", "", "Torrent", None, 1):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.post({"source": {"type": "torbox", "kind": kind, "item": 7, "file": 0}}),
+                                 refused)
+        self.assertEqual(self.post({"source": {"type": "torbox", "kind": "torrent", "item": 7, "file": 0}})[0],
+                         201)
+        # An older database may hold web downloads, all failed: they still list, show and cancel.
+        legacy = "01JABCDEFGHJKMNPQRSTVWXYZ0"
+        with self.queue._write() as db:
+            db.execute("""INSERT INTO jobs(id, created_at, updated_at, submitter, state, provider,
+                                           input_sha256, input_redacted, resource_ref, last_error_code)
+                          VALUES(?, 1, 2, 'phone', 'failed', 'torbox', ?, 'torbox', ?, 'unsafe-source')""",
+                       (legacy, hashlib.sha256(b"torbox:webdl:9:0").hexdigest(),
+                        json.dumps({"item": 9, "file": 0, "webdl": 1})))
+            db.execute("""INSERT INTO events(job_id, at, from_state, to_state)
+                          VALUES(?, 2, 'resolving', 'failed')""", (legacy,))
+        listed = self.get("jobs?state=failed")["jobs"]
+        self.assertEqual([(row["id"], row["provider"], row["last_error_code"]) for row in listed],
+                         [(legacy, "torbox", "unsafe-source")])
+        shown = self.get("jobs/" + legacy)
+        self.assertEqual((shown["state"], shown["events"][-1]["to_state"]), ("failed", "failed"))
+        self.assertEqual(self.api.handle(self.device, "POST", f"/api/v1/jobs/{legacy}/cancel"),
+                         (202, {"id": legacy, "control": "cancel"}))
+        self.queue.finish_control(legacy, "cancel")
+        self.assertEqual(self.get("jobs/" + legacy)["state"], "cancelled")
+
+    def test_a_stored_profile_name_stays_readable(self):
+        ident = self.queue.submit("fixture-source", submitter="phone")
+        with self.queue._write() as db:
+            db.execute("UPDATE jobs SET auth_profile='legacy-name' WHERE id=?", (ident,))
+        self.assertEqual([row["id"] for row in self.get("jobs")["jobs"]], [ident])
+        self.assertEqual(self.get("jobs/" + ident)["state"], "queued")
+        self.assertNotIn("auth_profile", self.get("jobs/" + ident))
+
+    def test_provider_routes_owner_only(self):
         adapter = self.api.torbox = Mock()
         def send(path, data, actor):
             body = json.dumps(data).encode()
             return self.api.handle(actor, "POST", "/api/v1/torbox/" + path, io.BytesIO(body), len(body))
         value = {"value": "a" * 40}
-        for path in ("lookup", "create", "files", "select", "catalogue"):
+        for path in ("files", "select", "catalogue"):
             self.assertEqual(send(path, value, self.device)[0], 403)
         self.assertFalse(adapter.mock_calls)
         self.assertEqual(send("catalogue", value, self.owner)[0], 400)
@@ -208,23 +243,22 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.api.handle(self.owner, "POST", "/api/v1/torbox/catalogue",
                                          io.BytesIO(), 0), (200, adapter.catalogue.return_value))
         adapter.catalogue.assert_called_once_with()
-        self.assertEqual(send("create", value, self.owner)[0], 400)
-        adapter.prepare_remote.return_value = {"result": "consent-required", "confirm": "fixture"}
-        self.assertEqual(send("lookup", value, self.owner)[0], 200)
-        adapter.prepare_remote.return_value = {"result": "unknown"}
-        self.assertEqual(send("create", {**value, "confirm": "fixture"}, self.owner)[0], 202)
         adapter.choices.return_value = {"files": []}
         self.assertEqual(send("files", {"job_id": "job"}, self.owner)[0], 200)
         self.assertEqual(send("select", {"job_id": "job", "source": {}}, self.owner)[0], 202)
+        # The provider items are never created or looked up from here: no such route.
+        for path, data in (("lookup", value), ("create", {**value, "confirm": "fixture"})):
+            self.assertEqual(send(path, data, self.owner), (400, {"error": "bad-request"}))
+        self.assertEqual([call[0] for call in adapter.mock_calls], ["catalogue", "choices", "select"])
 
     def test_submit_race_history_and_controls(self):
-        data = dict(url=URL, title="CANARY", auth_profile="files", category="movie")
+        data = dict(url=URL, title="CANARY", category="movie")
         with ThreadPoolExecutor(4) as pool:
             results = sorted(pool.map(self.post, [data] * 4), key=lambda r: r[0])
         self.assertEqual([201, 409, 409, 409], [r[0] for r in results])
         ident = results[0][1]["id"]
         self.assertEqual(results[1:], [(409, {"duplicate_of": ident})] * 3)
-        self.assertEqual(self.queue.get(ident)["auth_profile"], "files")
+        self.assertIsNone(self.queue.get(ident)["auth_profile"])
         self.assertEqual(self.post(dict(url=URL.replace("files", "FILES")))[0], 409)
         self.assertEqual(self.get("jobs?state=review")["jobs"], [])
         self.assertEqual(self.get("jobs?state=queued&limit=1")["jobs"][0]["id"], ident)
@@ -238,8 +272,11 @@ class JobTests(unittest.TestCase):
             self.assertEqual(self.post(raw)[0], 400)
         self.assertEqual(self.api.handle(self.device, "POST", "/api/v1/jobs", None, 65537)[0], 413)
         for data in (dict(url=URL, category=[]), dict(url=URL, title=URL),
-                     dict(url=URL, auth_profile="CANARY"), dict(url=URL, extra=True),
-                     dict(url="https://other.example.org", auth_profile="files"),
+                     dict(url=URL, extra=True), dict(url=URL, extra=""),
+                     # auth_profile is no longer a field: any value, even empty, is an unexpected field.
+                     dict(url=URL, auth_profile="CANARY"), dict(url=URL, auth_profile=""),
+                     dict(url="torbox:42/0", auth_profile=""),
+                     dict(source=dict(type="torbox", item=42, file=0), auth_profile=""),
                      dict(source=dict(type="torbox", item=True)), dict(source=dict(type="other")),
                      dict(url="https://127.0.0.1/"), dict(url="https://[::ffff:10.0.0.1]/")):
             status, body = self.post(data)

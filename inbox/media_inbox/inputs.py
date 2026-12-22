@@ -2,7 +2,6 @@
 
 import hashlib
 import hmac
-import html
 import json
 import os
 import re
@@ -17,11 +16,9 @@ class Resubmit(ValueError):
     """Keep the partial and await a verified source."""
 
 
-def torbox_source(kind, item, file):
-    if kind not in ("torrent", "webdl"):
-        raise ValueError("invalid-kind")
-    prefix = "torbox" if kind == "torrent" else "torbox:webdl"
-    return f"{prefix}:{item}:{file}"
+def torbox_source(item, file):
+    """The canonical text of a provider torrent item and file, hashed into `input_sha256`."""
+    return f"torbox:{item}:{file}"
 
 
 def torbox_ref(text):
@@ -67,10 +64,8 @@ class Inputs:
         self.key = key
         self.policy = policy
 
-    def direct(self, url, *, submitter, volatile=False, admission=None):
+    def direct(self, url, *, submitter, admission=None):
         canonical = _direct(url, self.policy)
-        if volatile:
-            return self.queue.submit(canonical, submitter=submitter, provider="volatile", admission=admission)
         cipher = _cipher(self.key)
 
         def seal(job_id, digest):
@@ -80,15 +75,13 @@ class Inputs:
         return self.queue.submit(canonical, submitter=submitter, provider="direct", seal=seal,
                                  admission=admission)
 
-    def torbox(self, item, file, *, submitter, admission=None, kind="torrent"):
+    def torbox(self, item, file, *, submitter, admission=None):
         ref = {"item": item}
         if file is not None:
             ref["file"] = file
         if any(type(n) is not int or not 0 <= n < 2**63 for n in ref.values()):
             raise ValueError("invalid-selection")
-        if kind == "webdl":
-            ref["webdl"] = 1
-        return self.queue.submit(torbox_source(kind, item, file), submitter=submitter, admission=admission,
+        return self.queue.submit(torbox_source(item, file), submitter=submitter, admission=admission,
                                  provider="torbox", public_ref=ref)
 
     def recover(self, job_id, *, supplied=None):
@@ -116,17 +109,3 @@ class Inputs:
             except InvalidTag:
                 pass
         raise Resubmit("verified-resubmission-required")
-
-
-def public_job(row):
-    """Single allowlist for status, events and logs; no caller or resolver free text."""
-    return {"id": row["id"], "state": row["state"], "input": row["input_redacted"],
-            "bytes_done": row["bytes_done"], "attempts": row["attempts"]}
-
-
-def log_line(row):
-    return json.dumps(public_job(row), separators=(",", ":"))
-
-
-def job_html(row):
-    return f"<pre>{html.escape(log_line(row))}</pre>"

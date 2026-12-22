@@ -144,7 +144,7 @@ class ValidationTests(unittest.TestCase):
         result = self.assertReason(None, "long.mkv", category="movie")
         self.assertAlmostEqual(result.duration, 601.0, delta=1.0)
 
-    # Size and provider hashes come before any probe
+    # Size comes before any probe
 
     def test_size(self):
         size = (self.job / "valid.mkv").stat().st_size
@@ -152,26 +152,13 @@ class ValidationTests(unittest.TestCase):
         self.assertReason("size", "valid.mkv", expected_size=size - 1)
         self.assertReason("unverified-size", "valid.mkv", expected_size=None)
 
-    def test_provider_hashes(self):
-        md5, sha = digest(self.job / "valid.mkv", "md5"), digest(self.job / "valid.mkv")
-        self.assertReason(None, "valid.mkv", md5=md5)
-        self.assertReason(None, "valid.mkv", sha256=sha)
-        self.assertReason("md5", "valid.mkv", md5="0" * 32)
-        self.assertReason("sha256", "valid.mkv", sha256="0" * 64)
-        self.assertReason("sha256", "valid.mkv", md5=md5, sha256="0" * 64)
-
     # Truncation: which check detects which cut
 
-    def test_truncation_with_provider_size_or_hash(self):
+    def test_truncation_with_the_expected_size(self):
         for name, original in [("cut.mp4", "valid.mp4"), ("cut.mkv", "valid.mkv"), ("cut90.mkv", "valid.mkv"),
                                ("cut.ts", "valid.ts")]:
-            source = self.originals[original]
-            with self.subTest(name=name, by="size"):
-                self.assertReason("size", name, expected_size=source.stat().st_size)
-            with self.subTest(name=name, by="md5"):
-                self.assertReason("md5", name, md5=digest(source, "md5"))
-            with self.subTest(name=name, by="sha256"):
-                self.assertReason("sha256", name, sha256=digest(source))
+            with self.subTest(name=name):
+                self.assertReason("size", name, expected_size=self.originals[original].stat().st_size)
 
     def test_truncation_without_reference(self):
         self.assertReason("probe", "cut.mp4")                    # moov atom not found
@@ -182,9 +169,8 @@ class ValidationTests(unittest.TestCase):
 
     def test_damaged_tail_same_size(self):
         self.assertReason({"head", "tail"}, "tail-damaged.mkv")
-        self.assertReason("md5", "tail-damaged.mkv", md5=digest(self.job / "valid.mkv", "md5"))
-        self.assertReason(None, "tail-damaged.ts")               # limitation: only a hash catches it
-        self.assertReason("sha256", "tail-damaged.ts", sha256=digest(self.job / "valid.ts"))
+        damaged = self.assertReason(None, "tail-damaged.ts")     # limitation: only a hash tells it apart
+        self.assertNotEqual(damaged.sha256, digest(self.job / "valid.ts"))
 
     def test_damaged_head(self):
         self.assertReason({"probe", "head"}, "head-damaged.mkv")

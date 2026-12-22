@@ -4,6 +4,7 @@ All names and contents are synthetic; nothing outside the temporary folder is to
 import os
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 
@@ -81,7 +82,8 @@ class CleanJobTests(InventoryTestCase):
         self.assertEqual(roles["Show.S01/poster.jpg"], "image")
         self.assertEqual(sorted(e.sidecar_of for e in result.entries if e.role == "subtitle"),
                          ["Show.S01/Show.S01E01.mkv", "Show.S01/Show.S01E02.mkv"])
-        self.assertEqual(result.event["roles"], {"image": 1, "info": 1, "sample": 2, "subtitle": 2, "video": 3})
+        self.assertEqual(Counter(e.role for e in result.entries),
+                         {"image": 1, "info": 1, "sample": 2, "subtitle": 2, "video": 3})
 
     def test_inventory_changes_nothing(self):
         self.stage({"Film.mkv": MKV, "Film.exe": b"MZ", "a.zip": b"PK\x03\x04"})
@@ -142,12 +144,9 @@ class GateTests(InventoryTestCase):
         result = self.scan()
         self.assertEqual((result.decision, result.reasons), ("quarantine", ("archive", "executable")))
         self.assertEqual(len(result.entries), 5)  # every file is retained in the record
-        self.assertEqual(result.event, {
-            "decision": "quarantine", "reasons": ["archive", "executable"],
-            "roles": {"archive": 1, "executable": 1, "subtitle": 1, "video": 2},
-            "files": 5, "bytes": 2 * len(MKV) + len(SRT) + 2 + 4,
-        })
-        self.assertNotIn("setup", repr(result.event))
+        self.assertEqual(Counter(e.role for e in result.entries),
+                         {"archive": 1, "executable": 1, "subtitle": 1, "video": 2})
+        self.assertEqual(sum(e.size for e in result.entries), 2 * len(MKV) + len(SRT) + 2 + 4)
         for name, data in files.items():
             self.assertEqual((self.job / name).read_bytes(), data)
 

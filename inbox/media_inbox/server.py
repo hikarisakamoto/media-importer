@@ -182,12 +182,6 @@ class Jobs:
             if path == "/torbox/catalogue" and not length:
                 return 200, self.torbox.catalogue()
             data = _body(stream, length)
-            if path == "/torbox/lookup" and set(data) == {"value"}:
-                return 200, self.torbox.prepare_remote(data["value"])
-            if (path == "/torbox/create" and set(data) == {"value", "confirm"}
-                    and isinstance(data["confirm"], str)):
-                result = self.torbox.prepare_remote(**data)
-                return (202 if result["result"] == "unknown" else 200), result
             if not isinstance(data.get("job_id"), str):
                 raise Denied(400)
             if path == "/torbox/files" and set(data) == {"job_id"}:
@@ -270,31 +264,28 @@ class Jobs:
     def _submit(self, name, data, *, canary=False):
         category = data.pop("category", "auto")
         title = data.pop("title", "")
-        profile = data.pop("auth_profile", "")
         if (not isinstance(category, str) or category not in CATEGORIES
                 or not isinstance(title, str) or len(title) > 200 or not title.isprintable()
-                or "://" in title or not isinstance(profile, str)):
+                or "://" in title):
             raise ValueError
         admission = Admission(self.settings.max_queue, self.settings.submissions_per_hour,
-                              category, title or None, profile or None, canary)
+                              category, title or None, canary)
         if set(data) == {"url"} and isinstance(data["url"], str):
             if ref := torbox_ref(data["url"]):
                 data = {"source": ref}
         if set(data) == {"url"} and isinstance(data["url"], str):
-            dest = parse(data["url"], self.inputs.policy)
-            if profile:
-                self.providers.headers_for(dest.host, profile)
-            vet(dest, self.resolve)
+            vet(parse(data["url"], self.inputs.policy), self.resolve)
             job_id = self.inputs.direct(data["url"], submitter=name, admission=admission)
-        elif set(data) == {"source"} and isinstance(data["source"], dict) and not profile:
+        elif set(data) == {"source"} and isinstance(data["source"], dict):
             source = data["source"]
-            if (source.get("type") != "torbox" or set(source) - {"kind"} not in
-                    ({"type", "item"}, {"type", "item", "file"}) or
-                    ("file" in source and source["file"] is None)):
+            # Torrent items are the only provider source; "kind" may name them and nothing else.
+            if (source.get("type") != "torbox" or source.get("kind", "torrent") != "torrent"
+                    or set(source) - {"kind"} not in ({"type", "item"}, {"type", "item", "file"})
+                    or ("file" in source and source["file"] is None)):
                 raise ValueError
             self.providers.require_torbox()
             job_id = self.inputs.torbox(source["item"], source.get("file"),
-                                        submitter=name, admission=admission, kind=source.get("kind", "torrent"))
+                                        submitter=name, admission=admission)
         else:
             raise ValueError
         return 201, {"id": job_id, "state": "queued"}

@@ -1,7 +1,7 @@
 """Files outside the inbox package that some tests read, and the one rule for when they may be absent.
 
 The repository root is two folders above this file. The inbox image's test stage holds only the
-package and `tests/test_*.py` (hence this module's name), and it sets MEDIA_INBOX_IMAGE_TESTS=1.
+package, `tests/test_*.py` (hence this module's name) and `tests/fixtures/`, and it sets MEDIA_INBOX_IMAGE_TESTS=1.
 Only there may a test that needs one of these files skip; anywhere else a missing file fails it.
 """
 

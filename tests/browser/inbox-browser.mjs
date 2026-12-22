@@ -223,6 +223,13 @@ try {
     assert.deepEqual(JSON.parse(post.postData), {category:"auto",source:{type:"torbox",kind:"torrent",item:42,file:7}});
   }
   assert.ok(requests.every(r => !JSON.stringify(r).includes("SYNTHETIC")));
+  // The page offers only the sources the service accepts, and a typed item is sent as a torrent.
+  await js(`document.querySelector("[data-tab=add]").click()`);
+  assert.deepEqual(await js(`[...$("kind").options].map(o => o.value)`), ["direct", "torrent", "stream"]);
+  await js(`$("notice").textContent=""; $("kind").value="torrent"; source(); $("item").value="5"; $("send").click()`);
+  await until(`$("notice").textContent === "Queued."`);
+  assert.deepEqual(JSON.parse(requests.findLast(r => r.method==="POST" && r.url.endsWith("/jobs")).postData),
+    {category:"auto",source:{type:"torbox",kind:"torrent",item:5}});
   await js(`document.querySelector("[data-tab=add]").click()`);
   const wrapper = vectors.find(v => v.input?.includes("/elfmagic/Lantern")).input;
   await js(`$("kind").value="stream"; source(); $("paste").value=${JSON.stringify(wrapper.replace("Lantern","Elsewhere"))}; $("send").click()`);

@@ -55,9 +55,10 @@ for the client and decoder tests; `openssl` for the integration stub's tests.
 | `engine/` | The engine image: aria2 built from source with `expected-size-etag-guard.patch`, entry point, health probe, configuration. |
 | `cli/` | The Bash client `media` and its tests. |
 | `examples/compose/` | A Compose file for the two services, and an example settings file. |
-| `docs/` | Architecture, configuration, HTTP interface, invariants, share targets, contracts. |
+| `docs/` | Architecture, configuration, HTTP interface, invariants, share targets, contracts, upgrading, releasing. |
 | `tests/` | Decoder tests and vectors (`js/`, `vectors/`, `reference/`), the browser smoke test (`browser/`), and the stub provider (`integration/`). |
-| `.github/workflows/` | Continuous integration. |
+| `scripts/` | The release helper `release.py` and its tests. |
+| `.github/` | Continuous integration, the release workflow and Dependabot's configuration. |
 
 ## Tests
 
@@ -75,6 +76,9 @@ python3 -B cli/test_media.py
 node tests/js/test-stream.mjs
 (cd tests/reference && python3 -B -m unittest test_stream_fields)
 (cd tests/integration && python3 -B -m unittest test_stub_provider)
+
+# Release helper
+python3 -B -m unittest discover -s scripts
 ```
 
 `node tests/browser/inbox-browser.mjs` is a phone-width smoke test of the page; it needs a Chromium
@@ -120,6 +124,10 @@ Details: [docs/invariants.md](docs/invariants.md) and [SECURITY.md](SECURITY.md)
 - [docs/invariants.md](docs/invariants.md): the rules the code keeps, and their tests.
 - [docs/share-targets.md](docs/share-targets.md): sharing links from a phone or a browser.
 - [docs/contracts/engine-options.md](docs/contracts/engine-options.md): the engine's two options.
+- [docs/contracts/state-read.md](docs/contracts/state-read.md): what a program that reads the inbox's
+  database, or publishes its nightly copy while it is stopped, may rely on.
+- [docs/upgrading.md](docs/upgrading.md): schema numbers, upgrading, rolling back, checking a copy.
+- [docs/releasing.md](docs/releasing.md): how a release is made and verified.
 - [cli/README.md](cli/README.md): installing and using the Bash client.
 - [engine/README.md](engine/README.md): the engine image.
 - [CHANGELOG.md](CHANGELOG.md).

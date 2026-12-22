@@ -73,7 +73,7 @@ class ImportTests(Fixture, unittest.TestCase):
     def test_missing_library_then_partial_pack_restart(self):
         jid = self.job()
         pack = [self.file(jid), self.file(jid, "film.en.srt", b"text", "subtitle"),
-                self.file(jid, "trailer.mp4", b"trailer", "extra")]
+                self.file(jid, "film.fr.srt", b"texte", "subtitle")]
         self.imports.confirm(jid, pack)
         self.marker.write_text("wrong")
         self.imports.run(jid)
@@ -99,6 +99,13 @@ class ImportTests(Fixture, unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM temporary_files").fetchone()[0], 3)
             self.assertEqual(db.execute("SELECT count(*) FROM events WHERE to_state='imported'").fetchone()[0], 1)
         self.assertFalse(list((self.root / "review" / jid).iterdir()))
+
+    def test_only_video_and_subtitle_roles_are_placed(self):
+        jid = self.job()
+        for role in ("extra", "sample", "info"):
+            with self.subTest(role=role), self.assertRaises(Conflict):
+                self.imports.confirm(jid, [self.file(jid), self.file(jid, "trailer.mp4", b"trailer", role)])
+        self.assertEqual(self.q.get(jid)["state"], "review")
 
     def test_external_target_race(self):
         jid = self.job()

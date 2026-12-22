@@ -424,9 +424,8 @@ class Contract(Harness):
                  {"url": "https://example.com/a", "category": "movie"}),
                 (("media-add", "--category", "series", "torbox:12345/3"),
                  {"url": "torbox:12345/3", "category": "series"}),
-                (("media-add", "-c", "anime", "-t", "Tears of Steel", "-a", "seedbox", "https://example.com/b"),
-                 {"url": "https://example.com/b", "category": "anime", "title": "Tears of Steel",
-                  "auth_profile": "seedbox"})):
+                (("media-add", "-c", "anime", "-t", "Tears of Steel", "https://example.com/b"),
+                 {"url": "https://example.com/b", "category": "anime", "title": "Tears of Steel"})):
             with self.subTest(argv=argv):
                 result = self.run_client(*argv, plan=[created])
                 body = self.one(result, "POST", "/jobs")
@@ -436,6 +435,15 @@ class Contract(Harness):
                                for header in result.sent[0]["headers"]])
                 self.assertEqual(result.code, 0, result.text)
                 self.assertIn(JOB, result.out)
+
+    def test_add_has_no_profile_option(self):
+        for argv in (("media-add", "-a", "seedbox", "https://example.com/b"),
+                     ("media", "add", "--auth-profile", "seedbox", "https://example.com/b")):
+            with self.subTest(argv=argv):
+                result = self.run_client(*argv)
+                self.assertEqual(result.code, 2)
+                self.assertIn("unknown option for add", result.err)
+                self.assertFalse(result.sent)
 
     def test_add_from_stdin_never_reaches_argv(self):
         for url, argv in ((SECRET, ("media-add", "-")), (SECRET, ("media", "add", "-c", "movie", "-")),

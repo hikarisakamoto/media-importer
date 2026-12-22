@@ -21,7 +21,7 @@ from media_inbox import direct as module
 from media_inbox.aria2 import Driver
 from media_inbox.db import Queue
 from media_inbox.direct import Direct, Held, Probe, Rejected, Retry, check, request, retry_after
-from media_inbox.inputs import Inputs, log_line
+from media_inbox.inputs import Inputs
 from media_inbox.security import Destination, DestinationError, Vetted
 
 NOW = 1_800_000_000.0
@@ -312,15 +312,17 @@ class Resolve(Case):
                 self.rows.clear()
                 self.driver.poll()
 
-    def test_profiles_and_lost_links(self):
+    def test_a_stored_profile_name_is_ignored(self):
+        # The column stays in the schema; an older database may hold a name in it. No credential
+        # is ever added: the job is fetched like any other direct link.
         job = self.submit()
         with self.queue._write() as db:
             db.execute("UPDATE jobs SET auth_profile='site' WHERE id=?", (job,))
         self.direct.tick()
-        self.assertEqual(self.outcome(job), ("failed", "profile-unsupported"))
-        stream = self.inputs.direct("https://files.example.org/once.mkv", submitter="fixture", volatile=True)
-        self.direct.tick()
-        self.assertEqual(self.outcome(stream), ("failed", "link-expired-resubmit"))   # nothing was stored
+        self.assertEqual(self.outcome(job), ("downloading", None))
+        self.assertNotIn("header", self.sent[-1][1])
+
+    def test_lost_link_key(self):
         lost = self.submit("https://files.example.org/lost.mkv")
         self.inputs.key.unlink()
         self.direct.tick()
@@ -760,8 +762,9 @@ class Gates(Case):
         self.assertEqual(self.row(other)["state"], "queued")
         self.assertEqual(self.row(held)["control"], "cancel")
         self.assertEqual(self.origin.calls, [])
-        self.assertTrue(Direct.matches({"provider": "direct"}) and Direct.matches({"provider": "volatile"}))
-        self.assertFalse(Direct.matches({"provider": "torbox"}) or Direct.matches({"provider": None}))
+        self.assertTrue(Direct.matches({"provider": "direct"}))
+        for provider in ("torbox", None, "volatile"):
+            self.assertFalse(Direct.matches({"provider": provider}))
 
     def test_one_bad_source_does_not_block_the_next(self):
         bad = self.submit("https://files.example.org/bad.mkv", get_reply=Probe(404))
@@ -791,7 +794,7 @@ class Redaction(Case):
         text = [self.dump()]
         for job in (ok, refused, unsafe, busy):
             row = self.row(job)
-            text += [log_line(row), repr(dict(row))]
+            text += [repr(dict(row))]
             self.assertEqual(row["input_redacted"], "direct")
             self.assertIsNone(row["last_error_text"])
         transfer, = transfers

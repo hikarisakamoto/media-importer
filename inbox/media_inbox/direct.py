@@ -93,7 +93,7 @@ class Direct:
 
     @staticmethod
     def matches(job):
-        return job["provider"] in {"direct", "volatile"}
+        return job["provider"] == "direct"
 
     def inspect(self, jid, url, method):
         def guarded_dns(host, port):
@@ -118,8 +118,6 @@ class Direct:
         return source, reply
 
     def prepare(self, job):
-        if job["auth_profile"]:
-            raise Rejected("profile-unsupported")
         try:
             return self.inputs.recover(job["id"])
         except Resubmit:

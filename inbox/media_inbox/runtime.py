@@ -48,15 +48,12 @@ def _resolve(host, port):
 
 
 def assemble(settings, root, state, *, api=None, relay=None):
-    enabled_provider = settings.torbox_auth in ("query", "bearer")
-    if (settings.torbox_auth not in ("disabled", "query", "bearer")
+    enabled_provider = settings.torbox_auth == "query"
+    if (settings.torbox_auth not in ("disabled", "query")
             or enabled_provider != (api is not None) or enabled_provider != (relay is not None)):
         raise ConfigError("TORBOX_AUTH")
-    if settings.jellyfin_notify:
-        raise ConfigError("JELLYFIN_NOTIFY")
     accounts = providers.load(root / "providers")
-    # Keep arbitrary direct-link credential profiles out of the service.
-    accepted = providers.Providers(accounts.require_torbox() if enabled_provider else None, ())
+    accepted = providers.Providers(accounts.require_torbox() if enabled_provider else None)
     signing = bytes.fromhex(_key(root, "inbox_secret_key"))
     rpc = Rpc(_key(root, "aria2_rpc_secret"), settings.rpc_host, settings.rpc_port)
     link = root / "inbox_link_key"

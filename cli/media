@@ -53,7 +53,7 @@ usage() {
   cat <<'U'
 usage: media [--owner] COMMAND ...    or by short name: media-add, media-status, media-list, ...
        media add [-c|--category movie|series|anime|documentary|video|auto] [-t|--title HINT]
-                 [-a|--auth-profile NAME] URL | torbox:ITEM[/FILE] | -
+                 URL | torbox:ITEM[/FILE] | -
            "-" reads one ordinary URL from stdin: use it for a link with a key in it
        mimport [URL|-]         paste privately or pipe a Stremio video download link; queue one exact match
        media add --stream -    check locally with Node.js; nothing is sent
@@ -373,12 +373,11 @@ cmd_add() {
     stream_hint
     return
   fi
-  local category=auto title='' profile='' url extra=''
+  local category=auto title='' url extra=''
   while (($#)); do
     case $1 in
       -c|--category) (($# > 1)) || bad "$1 needs a value"; category=$2; shift 2;;
       -t|--title) (($# > 1)) || bad "$1 needs a value"; title=$2; shift 2;;
-      -a|--auth-profile) (($# > 1)) || bad "$1 needs a value"; profile=$2; shift 2;;
       --) shift; break;;
       -?*) bad "unknown option for add";;
       *) break;;
@@ -419,9 +418,9 @@ cmd_add() {
   fi
   local body
   body=$(jq -cn --arg category "$category" --rawfile url <(printf '%s' "$url") \
-      --rawfile title <(printf '%s' "$title") --rawfile profile <(printf '%s' "$profile") '
-    {url: $url, category: $category} + (if $title != "" then {title: $title} else {} end)
-    + (if $profile != "" then {auth_profile: $profile} else {} end)') || die "cannot build the request"
+      --rawfile title <(printf '%s' "$title") '
+    {url: $url, category: $category} + (if $title != "" then {title: $title} else {} end)') \
+    || die "cannot build the request"
   call POST /jobs "$body"
   show '"\(.state | safe) \(.id | safe)"'
 }
