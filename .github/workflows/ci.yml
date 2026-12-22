@@ -1,14 +1,25 @@
 name: CI
 
-on: [push, pull_request]
+# The release workflow (release.yml) calls this one as its test stage before it builds anything.
+on:
+  push:
+  pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
-# A newer push to the same branch or pull request cancels the run it supersedes.
+# A newer push to the same branch or pull request cancels the run it supersedes. A run for a tag is never
+# cancelled: it may be the test stage of a release. When release.yml calls this workflow, github.workflow is the
+# caller's name, so this group differs from the release's own.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+# An explicit bash runs every step with -o pipefail, so a failing test piped into tee fails its step.
+defaults:
+  run:
+    shell: bash
 
 # Every job runs only in a public repository, on a standard GitHub-hosted runner.
 
@@ -107,6 +118,23 @@ jobs:
         run: docker build --progress=plain -t media-importer-ci-engine engine/
       - name: Test the built image
         run: engine/tests/test_image.sh media-importer-ci-engine
+
+  release-scripts:
+    name: Release scripts
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Release script tests, no test may be skipped
+        run: |
+          python3 -B -m unittest discover -s scripts -v 2>&1 | tee "$RUNNER_TEMP/release.log"
+          if grep -q 'skipped=' "$RUNNER_TEMP/release.log"; then echo "::error::tests were skipped"; exit 1; fi
 
   tree:
     name: Tracked files
