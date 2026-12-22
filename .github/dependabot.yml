@@ -1,0 +1,16 @@
+# Weekly update pull requests for the GitHub Actions the workflows use. Dependabot keeps the commit pins and
+# their version comments.
+#
+# Not covered here, and why (docs/releasing.md has the manual steps):
+# - The base images: both Dockerfiles take them from an ARG default (`FROM ${PYTHON_IMAGE}`,
+#   `FROM alpine:${ALPINE_VERSION}`), and Dependabot's Dockerfile parser only reads an image, tag or digest
+#   written on the FROM line itself.
+# - The Python requirements: inbox/requirements*.txt are made with `uv pip compile` for x86-64 musl with
+#   --python-platform, --no-build and, for the test set, --constraint requirements.txt. Dependabot's pip and uv
+#   updaters regenerate a compiled file without those options, so the result would not be the documented lock.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
