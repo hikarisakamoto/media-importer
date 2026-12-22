@@ -196,18 +196,6 @@ class UseTests(FileTestCase):
                 self.assertCode("auth_profiles.host", loaded.headers_for, host, "synthetic-dav")
         self.assertCode("auth_profiles.name", loaded.headers_for, "dav.example.net", "other")
 
-    def test_redact_provider_messages(self):
-        key = "SYNTHETIC+KEY/WITH=SPECIALS-000"
-        self.write(f'[torbox]\napi_key = "{key}"\n[[auth_profiles]]\nname = "a"\nhost = "dav.example.net"\n'
-                   f'header = "Authorization: {BASIC}"\n')
-        loaded = providers.load(self.path)
-        message = (f"401 for https://api.torbox.example/v1/x?token={key} and "
-                   f"token=SYNTHETIC%2BKEY%2FWITH%3DSPECIALS-000 with {BASIC}")
-        redacted = loaded.redact(message)
-        for value in (key, "SYNTHETIC%2BKEY%2FWITH%3DSPECIALS-000", BASIC):
-            self.assertNotIn(value, redacted)
-        self.assertEqual(redacted.count(providers.REDACTED), 3)
-
 
 class RotationTests(FileTestCase):
     def test_rotation_takes_effect_and_keeps_nothing(self):

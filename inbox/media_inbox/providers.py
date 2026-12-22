@@ -20,7 +20,6 @@ import stat
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote
 
 PROVIDERS = Path("/run/secrets/providers")
 MAX_BYTES = 64 * 1024
@@ -29,7 +28,6 @@ TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 HOST = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
 FORBIDDEN_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection", "upgrade",
                                "te", "trailer", "keep-alive", "proxy-connection", "cookie2"})
-REDACTED = "[redacted]"
 
 
 class ProviderError(ValueError):
@@ -101,16 +99,6 @@ class Providers:
                     raise ProviderError("auth_profiles.host")
                 return {item.header: item.value.reveal()}
         raise ProviderError("auth_profiles.name")
-
-    def redact(self, text: str) -> str:
-        """Remove every loaded secret, plain or percent-encoded, from a provider message."""
-        values = [p.value.reveal() for p in self.profiles]
-        if self.torbox is not None:
-            values.append(self.torbox.api_key.reveal())
-        for value in sorted(values, key=len, reverse=True):
-            for form in {value, quote(value, safe=""), quote(value)}:
-                text = text.replace(form, REDACTED)
-        return text
 
 
 def _secret(value, key: str) -> Secret:
