@@ -2,15 +2,16 @@ import io
 import json
 import secrets
 import socketserver
+import sqlite3
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
-from media_inbox.aria2 import HELD_REPEAT, Driver, NotReady, Transfer
+from media_inbox.aria2 import HELD_REPEAT, ORPHANS, Driver, NotReady, Transfer
 from media_inbox.db import Conflict, Queue
 from media_inbox.health import Health
 from media_inbox.rpc import Rpc, RpcError
@@ -120,8 +121,13 @@ class Recovery(unittest.TestCase):
         self.rpc.call.assert_not_called()
         self.rpc.call.side_effect = None
         self.rows["orphan"] = dict(dir="/downloads/other", status="active")
-        with self.assertRaises(Conflict):
-            self.driver.poll()
+        with redirect_stderr(io.StringIO()):
+            self.driver.poll()  # recorded, not raised: dispatch reads the record
+        self.rpc.call.assert_called_once_with("forcePause", "orphan")
+        self.driver.gate = lambda *_: True
+        self.assertIs(self.driver.gate(self.jid, 0), False)  # held like a closed gate,
+        with self.assertRaises(NotReady):                     # not refused as a conflict of this job
+            self.driver.dispatch(self.jid, self.transfer)
         self.rpc.call.assert_called_once_with("forcePause", "orphan")
 
     def test_every_option_sent_is_a_string_and_the_size_is_the_byte_count(self):
@@ -142,6 +148,80 @@ class Recovery(unittest.TestCase):
                 self.assertEqual(options.get("expected-etag"), tag)
                 self.assertEqual(options["pause"], "true")  # started only after the engine shows the guard
                 self.rpc.start_guarded.assert_called_once_with(options["gid"], options)
+
+    def test_a_stored_control_is_answered_even_when_the_poll_fails(self):
+        gid = self.driver.dispatch(self.jid, self.transfer)
+        self.rpc.call.side_effect = None
+        for fault in (RpcError(), Conflict("Transfer directory mismatch"), OSError(5, "synthetic"),
+                      sqlite3.OperationalError("synthetic")):
+            with self.subTest(fault=type(fault).__name__):
+                with closing(sqlite3.connect(self.queue.path, autocommit=True)) as db:
+                    db.execute("UPDATE jobs SET control=NULL WHERE id=?", (self.jid,))
+                self.driver.next_poll = 99
+                self.rpc.snapshot.side_effect = fault
+                self.assertIsNone(self.driver.control(self.jid, "pause"))
+                self.assertEqual(self.queue.get(self.jid)["control"], "pause")
+                self.assertEqual(self.driver.next_poll, 0)  # the next poll applies it
+        self.rpc.snapshot.side_effect = None
+        self.driver.poll()
+        self.rpc.call.assert_called_with("forcePause", gid)
+        self.rows[gid]["status"] = "paused"
+        self.now += 5
+        self.driver.poll()
+        self.assertEqual(self.queue.get(self.jid)["state"], "paused")
+
+    def test_paused_engine_after_restart(self):
+        gid = self.driver.dispatch(self.jid, self.transfer)
+        self.rows[gid].update(status="paused")
+        self.driver.poll()
+        self.assertEqual(self.queue.get(self.jid)["state"], "paused")
+        self.rpc.call.side_effect = None
+        self.queue.request_control(self.jid, "resume")
+        self.now += 5
+        self.driver.poll()
+        self.rpc.call.assert_called_with("forceRemove", gid)
+        self.assertEqual(self.queue.get(self.jid)["state"], "paused")
+        self.rows[gid].update(status="removed")
+        self.now += 5
+        self.driver.poll()
+        self.assertEqual(self.queue.get(self.jid)["state"], "link-expired")
+        self.assertEqual(self.rpc.call.call_count, 2)
+
+    def test_controls_bypass_cadence_and_wait_for_writer(self):
+        gid = self.driver.dispatch(self.jid, self.transfer)
+        self.path.write_bytes(b"partial")
+        self.control.write_bytes(b"control")
+        self.rpc.call.side_effect = None
+        self.driver.poll()
+        self.driver.control(self.jid, "pause")
+        self.rpc.call.assert_called_with("forcePause", gid)
+        self.rows[gid]["status"] = "paused"
+        self.now += 5
+        self.driver.poll()
+        self.driver.control(self.jid, "keep")
+        self.rpc.call.assert_called_with("forceRemove", gid)
+        self.assertEqual(self.queue.get(self.jid)["control"], "keep")
+        self.rows.clear()
+        Driver(self.queue, self.rpc, gate=lambda *_: True, storage=self.storage, incoming=self.root).poll()
+        self.assertEqual(self.queue.get(self.jid)["state"], "review")
+        self.assertEqual(self.path.read_bytes(), b"partial")
+        self.assertEqual(self.control.read_bytes(), b"control")
+        self.driver.control(self.jid, "cancel")
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.control.exists())
+        self.assertEqual(self.queue.get(self.jid)["state"], "cancelled")
+
+    def test_cancel_stops_before_removal(self):
+        gid = self.driver.dispatch(self.jid, self.transfer)
+        self.path.write_bytes(b"partial")
+        self.rpc.call.side_effect = None
+        self.driver.control(self.jid, "cancel")
+        self.rpc.call.assert_called_with("forceRemove", gid)
+        self.assertTrue(self.path.exists())
+        self.rows[gid]["status"] = "removed"
+        self.driver.poll()
+        self.assertFalse(self.path.exists())
+
 
 class FakeAria2(socketserver.ThreadingTCPServer):
     """A small JSON-RPC aria2 on 127.0.0.1 for the real `Rpc` client.
@@ -401,3 +481,38 @@ class EngineTests(unittest.TestCase):
         job = self.queue.get(jid)
         self.assertEqual((job["state"], job["attempts"]), ("queued", 1))
         self.assertEqual(self.lines(), ["media-inbox: dispatch failed (download-unguarded)"])
+
+    def test_unowned_transfer_is_recorded_shown_and_blocks_dispatch(self):
+        self.engine.downloads["00000000000000aa"] = {"status": "active",
+                                                     "options": {"dir": "/downloads/other", "expected-size": "5"}}
+        jid = self.job()
+        self.driver.poll()
+        self.assertEqual(self.engine.downloads["00000000000000aa"]["status"], "paused")
+        self.assertEqual(self.driver.orphans, 1)
+        self.assertIs(self.health.check()["aria2"], False)
+        self.assertIs(self.driver.gate(jid, 0), False)
+        with self.assertRaises(NotReady):
+            self.driver.dispatch(jid, self.transfer)
+        self.assertNotIn("addUri", self.engine.calls)
+        self.now += 5
+        self.driver.poll()
+        self.assertEqual(self.lines(), ["media-inbox: unowned transfers=1 (engine-orphans)"])
+
+        del self.engine.downloads["00000000000000aa"]  # the owner removed it
+        self.now += 5
+        self.driver.poll()
+        self.assertEqual(self.driver.orphans, 0)
+        self.assertIs(self.health.check()["aria2"], True)
+        self.assertIs(self.driver.gate(jid, 0), True)
+        self.assertIsNotNone(self.driver.dispatch(jid, self.transfer))
+        self.assertEqual(self.lines(), ["media-inbox: unowned transfers=1 (engine-orphans)",
+                                        "media-inbox: unowned transfers=0 (engine-orphans)"])
+
+    def test_a_new_process_replaces_the_recorded_count(self):
+        with self.queue._write() as db:
+            db.execute("INSERT INTO settings(key, value) VALUES(?, '3')", (ORPHANS,))
+        self.assertIs(self.health.check()["aria2"], False)
+        self.driver.poll()
+        self.assertIs(self.health.check()["aria2"], True)
+        self.assertEqual(self.lines(), [])
+

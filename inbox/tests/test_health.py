@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from media_inbox import health
+from media_inbox.aria2 import ORPHANS
 from media_inbox.db import Queue
 from media_inbox.health import CHECKS, Health
 from media_inbox.rpc import RpcError, RpcRefused, Unguarded
@@ -126,6 +127,15 @@ class HealthTests(unittest.TestCase):
                 self.rpc.guard = None
                 self.assertTrue(all(self.health.check().values()))
                 self.assertEqual(self.markers(), {})
+
+    def test_recorded_unowned_transfers_fail_aria2(self):
+        for value, healthy in (("2", False), ("1", False), ("0", True), (None, True)):
+            with self.subTest(recorded=value):
+                with closing(sqlite3.connect(self.queue.path, autocommit=True)) as db:
+                    db.execute("DELETE FROM settings WHERE key=?", (ORPHANS,))
+                    if value is not None:
+                        db.execute("INSERT INTO settings(key, value) VALUES(?, ?)", (ORPHANS, value))
+                self.assertEqual(self.health.check(), dict.fromkeys(CHECKS, True) | {"aria2": healthy})
 
     def test_each_fault_alone_fails_only_its_check(self):
         for name, part in self.parts.items():

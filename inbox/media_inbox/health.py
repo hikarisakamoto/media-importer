@@ -3,8 +3,9 @@
 `Health.check()` returns one boolean per name in `CHECKS`, always all of them, in that order:
 
     database  a write transaction on the queue database commits within DB_WAIT seconds
-    aria2     the engine answers `aria2.getVersion` over the private RPC and proves it enforces
-              the reservation (`Rpc.ensure_guard`: `getGlobalOption` lists `expected-size`)
+    aria2     the engine answers `aria2.getVersion` over the private RPC, proves it enforces the
+              reservation (`Rpc.ensure_guard`: `getGlobalOption` lists `expected-size`), and the
+              last dispatch poll recorded no transfer in it that no job owns (`aria2.ORPHANS`)
     egress    the injected callable says outbound traffic is still filtered
     library   the injected callable says the library gate holds (cached by its owner)
     storage   `storage.healthy()`: staging within its cap, floor free, not read-only
@@ -32,9 +33,11 @@ import sqlite3
 import stat
 import threading
 import time
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from .aria2 import ORPHANS
 from .backup import GRACE, SLOT, slot
 
 CHECKS = ("database", "aria2", "egress", "library", "storage", "backup")
@@ -113,7 +116,11 @@ class Health:
         if not (isinstance(reply, dict) and isinstance(reply.get("version"), str) and reply["version"]):
             return False
         self.rpc.ensure_guard(fresh=True)  # raises unless the engine enforces the reservation
-        return True
+        # mode=ro: reading the poll's record must never create a database.
+        uri = Path(self.queue.path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=DB_WAIT)) as db:
+            row = db.execute("SELECT value FROM settings WHERE key=?", (ORPHANS,)).fetchone()
+        return row is None or row[0] == "0"
 
     def _backup(self) -> bool:
         now = self.clock()

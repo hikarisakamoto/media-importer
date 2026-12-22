@@ -1,9 +1,10 @@
 """Single-worker dispatch and recovery. No provider URLs in durable state or diagnostics.
 
 A download reaches the engine only when the engine proves it enforces the reservation
-(`Rpc.ensure_guard`). Otherwise new work is held like a closed egress gate: `Driver.gate` answers
-False, so the fetchers start nothing, and `dispatch` raises `NotReady` (an `RpcError`, never a
-`Conflict`), so the worker's pass ends and every job stays pending. Each download
+(`Rpc.ensure_guard`) and the last poll found no transfer in it that no job owns (those are paused,
+counted and recorded under `ORPHANS`). Either condition holds new work like a closed egress gate:
+`Driver.gate` answers False, so the fetchers start nothing, and `dispatch` raises `NotReady` (an
+`RpcError`, never a `Conflict`), so the worker's pass ends and every job stays pending. Each download
 is added paused and started only after the engine shows it carries the size and ETag that were sent
 (`Rpc.start_guarded`); a download without them is removed unstarted and counts as a failed attempt,
 as does an `addUri` the engine refuses.
@@ -14,6 +15,7 @@ counts, never a URL or engine text.
 
 import hashlib
 import re
+import sqlite3
 import stat
 import sys
 import threading
@@ -27,12 +29,13 @@ from .egress import enforced
 from .rpc import RpcError, RpcRefused, Unguarded
 from .security import Vetted
 
+ORPHANS = "aria2.orphans"  # settings key: live engine transfers no job owns, as last counted by a poll
 HELD_REPEAT = 3600.0  # seconds before a dispatch still held for the same reason logs it again
 
 
 class NotReady(RpcError):
-    """The engine may not get a new download now: it does not prove the reservation guard. An
-    `RpcError`, so a worker pass treats it like an engine outage."""
+    """The engine may not get a new download now: it does not prove the reservation guard, or it holds
+    transfers no job owns. An `RpcError`, so a worker pass treats it like an engine outage."""
 
     text = "aria2 not ready"
 
@@ -94,6 +97,7 @@ class Driver:
         self.incoming, self.clock = incoming, clock
         self.next_poll = 0
         self.lock = threading.Lock()
+        self.orphans = None  # unowned live transfers at the last poll; None before the first one
         self.held_at = None  # clock time of the last "dispatch held" line; None while not held
 
     @property
@@ -121,7 +125,9 @@ class Driver:
             raise Conflict("Transfer gates closed")
 
     def _ready(self):
-        """Raise `NotReady` while the engine does not prove the guard."""
+        """Raise `NotReady` while unowned transfers are recorded or the engine does not prove the guard."""
+        if self.orphans:
+            raise NotReady
         try:
             self.rpc.ensure_guard()
         except Unguarded:
@@ -227,10 +233,16 @@ class Driver:
             self._poll()
 
     def control(self, job_id, action):
+        """Store a control and try to apply it at once. Once stored, it is the answer: the
+        immediate poll is best effort, and a control it leaves pending is applied by the next one."""
         with self.lock:
             self.queue.request_control(job_id, action)
-            self._poll(force=True)
-            if self.queue.get(job_id)["control"]:
+            try:
+                self._poll(force=True)
+                pending = self.queue.get(job_id)["control"] is not None
+            except (Conflict, RpcError, OSError, sqlite3.Error):
+                pending = True
+            if pending:
                 self.next_poll = 0
 
     def _poll(self, force=False):
@@ -246,12 +258,12 @@ class Driver:
         healthy = self.storage.healthy()
         allowed = self.egress(None, 0) is True
         owned = {j["dispatch_key"]: "/downloads/" + j["id"] for j in jobs}
-        orphan = False
-        for gid, row in rows.items():
-            if row["status"] in {"active", "waiting", "paused"} and owned.get(gid) != row["dir"]:
-                if row["status"] != "paused":
-                    self.rpc.call("forcePause", gid)
-                orphan = True
+        orphans = [gid for gid, row in rows.items()
+                   if row["status"] in {"active", "waiting", "paused"} and owned.get(gid) != row["dir"]]
+        self._record(len(orphans))
+        for gid in orphans:
+            if rows[gid]["status"] != "paused":
+                self.rpc.call("forcePause", gid)
         for job in jobs:
             gid = job["dispatch_key"]
             row = rows.get(gid)
@@ -284,8 +296,16 @@ class Driver:
             if (not healthy or not allowed) and job["control"] == "resume":
                 continue
             self._observe(job, row)
-        if orphan:
-            raise Conflict("Unowned transfer requires review")
+
+    def _record(self, count):
+        """Keep the orphan count for dispatch and, in the database, for the health check."""
+        if count == self.orphans:
+            return
+        with self.queue._write() as db:
+            db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)", (ORPHANS, str(count)))
+        if count or self.orphans:
+            _log(f"unowned transfers={count}", "engine-orphans")
+        self.orphans = count
 
     def _observe(self, job, row):
         jid, gid = job["id"], job["aria2_gid"]
