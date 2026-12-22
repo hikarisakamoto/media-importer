@@ -59,6 +59,7 @@ Routes under `/api/v1/` other than the account routes answer errors as JSON:
 | 409 | `{"error":"invalid-state"}` | not allowed in the job's current state |
 | 409 | `{"duplicate_of":"<job id>"}` | the same source is already queued |
 | 413 | `{"error":"body-too-large"}` | body over 64 KiB |
+| other 4xx | `{"error":"denied"}` | a refusal with no more specific word; no route answers this today |
 | 422 | `{"error":"unsupported","reason":"<code>"}` | the input or a value is not accepted; a refused submission names one of the [refusal reasons](#refusal-reasons), anything else says `invalid-input` |
 | 422 | `{"error":"<code>"}` | the provider refused, for example `object-missing` |
 | 429 | `{"error":"rate-limit"}` or `{"error":"queue-full"}` | admission limits |

@@ -30,6 +30,7 @@ ASSETS = {"/": ("index.html", "text/html"), "/inbox.js": ("inbox.js", "text/java
           "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
           "/icon.svg": ("icon.svg", "image/svg+xml"),
           "/inbox.css": ("inbox.css", "text/css")}
+DENIALS = {400: "bad-request", 401: "unauthorized", 403: "forbidden", 413: "body-too-large"}
 # Why a submission was refused. Each is a fixed string raised by the parser, the destination check or
 # the input store, never text from the link; docs/interface.md has one sentence per code.
 REFUSALS = frozenset({"invalid-input", "characters", "scheme", "credentials", "host", "port", "addon",
@@ -123,8 +124,8 @@ class Jobs:
         try:
             return self._route(request, method, target, stream, length)
         except Denied as exc:
-            return exc.status, {"error": {400: "bad-request", 401: "unauthorized",
-                                          403: "forbidden", 413: "body-too-large"}[exc.status]}
+            # Any other status still gets a reply; a lookup error here would drop the connection.
+            return exc.status, {"error": DENIALS.get(exc.status, "denied")}
         except Duplicate as exc:
             return 409, {"duplicate_of": exc.job_id}
         except Capacity as exc:

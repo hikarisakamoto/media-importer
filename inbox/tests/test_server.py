@@ -338,6 +338,13 @@ class JobTests(unittest.TestCase):
         self.api.inputs.direct = Mock(side_effect=ValueError("Invalid source CANARY"))
         self.assertEqual(self.post(dict(url=URL)), (422, {"error": "unsupported", "reason": "invalid-input"}))
 
+    def test_a_denial_with_an_unlisted_status_still_gets_a_reply(self):
+        from media_inbox.auth import Denied
+        for status, error in ((429, "denied"), (409, "denied"), (404, "denied"), (403, "forbidden")):
+            with self.subTest(status=status):
+                self.api.auth = Mock(authorize=Mock(side_effect=Denied(status)))
+                self.assertEqual(self.api.handle(self.device, "GET", "/api/v1/jobs"), (status, {"error": error}))
+
     def test_owner_limits(self):
         rpc = Mock()
         rpc.call.return_value = "OK"

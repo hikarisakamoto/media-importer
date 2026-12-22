@@ -73,3 +73,9 @@ There are no released images yet.
   client archive, the engine's corresponding source, the contracts and the database schema. See
   `docs/releasing.md`. No release has been made yet.
 - Weekly Dependabot updates for the workflows' GitHub Actions.
+
+### Fixed
+
+- A refusal raised inside a job route with a status the route wrapper had no word for would have closed
+  the connection without a reply. It now answers that status with `{"error":"denied"}`. No route
+  raises such a refusal today.
