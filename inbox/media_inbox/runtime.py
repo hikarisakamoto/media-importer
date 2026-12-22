@@ -16,7 +16,7 @@ from .aria2 import Driver
 from .auth import Auth
 from .backup import Backup
 from .cleanup import Cleanup
-from .db import Conflict, Queue
+from .db import Conflict, Queue, SchemaVersionError
 from .direct import Direct, Held
 from .health import Health
 from .imports import Imports
@@ -151,6 +151,11 @@ def serve(settings, env, root, *, api=None):
             api = Transport(egress.enforced)
         relay = (stack.enter_context(BridgeRelay(time.time, settings.relay_bind, settings.relay_peer))
                  if api is not None else None)
-        jobs, tasks = assemble(settings, root, state, api=api, relay=relay)
+        try:
+            jobs, tasks = assemble(settings, root, state, api=api, relay=relay)
+        except SchemaVersionError as error:
+            # Usually a database written by a newer release; it is left as it was.
+            print(f"media-inbox: {error}", file=sys.stderr)
+            return 1
         with Listener(("0.0.0.0", LISTEN_PORT), jobs, gateway=gateway, setup=setup) as server:
             return run(server, tasks, stop)

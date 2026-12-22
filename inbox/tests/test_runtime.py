@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import sqlite3
 import threading
 import unittest
 from pathlib import Path
@@ -77,6 +78,31 @@ class RuntimeTest(unittest.TestCase):
         settings = SimpleNamespace(import_auto_accept=False, torbox_auth="bearer")
         with self.assertRaisesRegex(ConfigError, "TORBOX_AUTH"):
             runtime.assemble(settings, Path("/missing"), Path("/missing"))
+
+    def test_a_newer_database_stops_startup_with_one_line_naming_both_versions(self):
+        env = {"PUBLIC_ORIGIN": "https://inbox.example.org", "LIBRARY_ID": "a" * 32}
+        with TemporaryDirectory() as folder:
+            root, state = Path(folder, "secrets"), Path(folder, "state")
+            root.mkdir()
+            state.mkdir()
+            for index, key in enumerate(("inbox_secret_key", "aria2_rpc_secret", "inbox_link_key")):
+                (root / key).write_text(str(index) * 64)
+            (root / "providers").write_text("")
+            (root / "providers").chmod(0o600)
+            db = sqlite3.connect(state / "inbox.sqlite")
+            db.execute("PRAGMA user_version=8")
+            db.close()
+            # serve() sets the umask and signal handlers for the process: keep this test from changing them.
+            with patch.object(runtime, "Path", return_value=state), \
+                    patch.object(runtime.os, "umask"), patch.object(runtime.signal, "signal"), \
+                    patch.object(runtime.Library, "refresh"), \
+                    patch.object(runtime, "Listener") as listener, \
+                    contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(runtime.serve(Settings.from_env(env), {"INBOX_GATEWAY": "10.90.0.2"}, root), 1)
+            listener.assert_not_called()
+            self.assertEqual(errors.getvalue().splitlines(),
+                             ["media-inbox: database schema version 8 is not supported: "
+                              "this release opens versions 0 to 7"])
 
     def test_dependency_retry_and_clean_stop(self):
         stop, server = threading.Event(), Server()

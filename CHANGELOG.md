@@ -33,6 +33,10 @@ There are no released images yet.
 - Only refused sign-ins count towards the limit of ten in five minutes (`POST /api/v1/login` and
   `/setup`). Successful ones no longer do, so a household signing in normally cannot lock everyone out.
   The limit is still shared by all callers. The `login_attempts` table keeps its shape.
+- A database with a schema number this release cannot open, such as one written by a newer release,
+  stops `--serve` with one line that names both numbers, `media-inbox: database schema version 8 is not
+  supported: this release opens versions 0 to 7`, instead of `media-inbox: service unavailable`. The
+  exit status stays 1 and the database is left as it was.
 
 ### Removed
 
