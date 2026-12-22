@@ -1,0 +1,133 @@
+{
+  "about": "Test values for golden-v7.sql. Every value is synthetic; see make_golden_v7.py.",
+  "schema_version": 7,
+  "clock": 1800000791.0,
+  "origin": "https://media.example.test",
+  "owner_password": "synthetic-owner-password-v7",
+  "session_signing_key": "synthetic-session-signing-key-for-golden-v7",
+  "link_key_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+  "direct_link": {
+    "job": "01MCC5RPXRSKJGAV1H31K3X0H6",
+    "url": "https://files.example.org/synthetic/golden-direct.mkv"
+  },
+  "device": {
+    "name": "synthetic-phone",
+    "token": "Zcs_0fjcgbOxCv6OxBQJG2n2nwwH-OcNfVMhzZ2J0SM"
+  },
+  "sessions": {
+    "owner": "djupVeIc_641H4nReZOGpi9KEmSrLORdajeM3cWJb8E.fd465ed6d015274db7efe20e26bf7c7915f9ab9bda32093db76e9dc7930398d0",
+    "device": "ngsJKJEOMQo1axtK7BMJiIHe4buf0vfHME_nF7NWDGs.8d6e409a56a9a9966119f44aa3fc3213f7fc49bd60396d163def0e168eabaa9a"
+  },
+  "limits": {
+    "max_concurrent": 3,
+    "max_download_mbps": 40
+  },
+  "imports_hold": "pause",
+  "provider_retry_until": 1800000909.0,
+  "watch_later": [
+    "Synthetic Kept Film (2002)/Synthetic Kept Film (2002).en.srt",
+    "Synthetic Kept Film (2002)/Synthetic Kept Film (2002).mkv"
+  ],
+  "jobs": [
+    {
+      "label": "queued",
+      "id": "01MCC5RPXRSKJGAV1H31K3X0H6",
+      "state": "queued"
+    },
+    {
+      "label": "resolving",
+      "id": "01MCC5RQX0MRSGXANQYCKM0P8C",
+      "state": "resolving"
+    },
+    {
+      "label": "pending-selection",
+      "id": "01MCC5RSVG0Q0KXEBDW5WCJD52",
+      "state": "pending-selection"
+    },
+    {
+      "label": "pending-provider",
+      "id": "01MCC5RWS81EWYEEM0R9J7R8Y1",
+      "state": "pending-provider"
+    },
+    {
+      "label": "waiting-space",
+      "id": "01MCC5RYQRQPTW7YR434RDGKHF",
+      "state": "waiting-space"
+    },
+    {
+      "label": "downloading",
+      "id": "01MCC5S0P8RR1GR1R6WBYKHC6N",
+      "state": "downloading"
+    },
+    {
+      "label": "paused",
+      "id": "01MCC5S3M039GXTPJBN31PBSEX",
+      "state": "paused"
+    },
+    {
+      "label": "link-expired",
+      "id": "01MCC5S8G8TXD0NFC0CNKKX9KV",
+      "state": "link-expired"
+    },
+    {
+      "label": "verifying",
+      "id": "01MCC5SBE0YSSFPFKEYPJP6QEF",
+      "state": "verifying"
+    },
+    {
+      "label": "quarantine",
+      "id": "01MCC5SFB06TZZWY243JTPAHRZ",
+      "state": "quarantine"
+    },
+    {
+      "label": "failed",
+      "id": "01MCC5SM78HFKZVEEDDDPWY6F8",
+      "state": "failed"
+    },
+    {
+      "label": "cancelled",
+      "id": "01MCC5SP5R5PDJZT2R9EHE4V7H",
+      "state": "cancelled"
+    },
+    {
+      "label": "queued-after-attempt",
+      "id": "01MCC5SV20EV87DMHCHFYH0FYW",
+      "state": "queued"
+    },
+    {
+      "label": "resolving-unknown-dispatch",
+      "id": "01MCC5SX0G4DGX3H4PFENZ8TY3",
+      "state": "resolving"
+    },
+    {
+      "label": "resolving-absent-dispatch",
+      "id": "01MCC5SYZ02VBEYXD58E6V7B46",
+      "state": "resolving"
+    },
+    {
+      "label": "waiting-library",
+      "id": "01MCC5T1WR0QVD2W2FVNKG55Q7",
+      "state": "waiting-library"
+    },
+    {
+      "label": "imported",
+      "id": "01MCC6FMAGXYWRN4801FFA3E10",
+      "state": "imported"
+    },
+    {
+      "label": "imported-and-removed",
+      "id": "01MCC6FW4GMJTSY1CY4GYAY9HY",
+      "state": "imported"
+    },
+    {
+      "label": "review",
+      "id": "01MCC6G5X0XJE9R31J8FAP8YXR",
+      "state": "review"
+    },
+    {
+      "label": "organising",
+      "id": "01MCC6GBRGSH1169F8M2MVDC71",
+      "state": "organising"
+    }
+  ]
+}

@@ -1,0 +1,58 @@
+# Upgrading and rolling back
+
+The inbox keeps its queue in `/state/inbox.sqlite`. The schema has a number, `PRAGMA user_version`;
+this release uses 7. The image and the database have to agree on that number, so an upgrade or a
+rollback is safe only when you know both.
+
+## The rule
+
+- Every release states the schema number before and after the upgrade. A release that leaves the
+  number unchanged says so too.
+- Migrations only go up. When the inbox opens a database with a lower number, it upgrades it in one
+  transaction, step by step, to its own number. It never lowers the number.
+- An inbox that finds a higher number than its own leaves the schema and the number as they are: it
+  refuses to start and exits with status 1.
+- So an image may be rolled back only to one with the same schema number. To go back past a schema
+  change, restore a copy made before the upgrade (below) and start the older image on it. Jobs
+  submitted after that copy was made are lost.
+
+Stored formats are part of the schema: the owner password's hash, the token and session digests, the
+encrypted direct links, and the names of the copy and marker files. A release that changes one of them
+raises the schema number.
+
+Programs outside the inbox that read the database follow their own, separately numbered agreement:
+[the state read contract](contracts/state-read.md).
+
+## Before an upgrade: check a copy
+
+The inbox makes a verified copy every day at its backup slot, in `/state/backup/inbox-<date>.sqlite`.
+Check the newest one before you upgrade:
+
+```sh
+docker compose exec inbox python -m media_inbox.backup --verify /state/backup/inbox-2027-01-15.sqlite
+```
+
+It opens the file read-only and prints the schema number when the copy is sound:
+
+```text
+backup: ok (schema version 7)
+```
+
+It exits 1 and prints a reason code instead when the copy fails a check: `backup: integrity` when the
+integrity or foreign key check fails or the `jobs` table is missing, `backup: version` when the schema
+number is 0.
+
+To restore a copy, stop the inbox, move `inbox.sqlite` and any `inbox.sqlite-wal` and
+`inbox.sqlite-shm` beside it out of the way, copy the backup file to `/state/inbox.sqlite`, and start
+the inbox.
+
+## From an earlier private build
+
+The first public release opens a version-7 database from an earlier private build as it is: no
+migration runs and nothing in the database changes. A test rebuilds such a database, written by that
+earlier build with synthetic data, and checks that this release reads every job, decrypts the stored
+links with the same key, and accepts the stored password, device tokens and sessions
+(`inbox/tests/test_schema_v7.py`).
+
+The configuration does need a look: some settings are new or now used as given. See
+[Upgrading from an earlier private build](configuration.md#upgrading-from-an-earlier-private-build).
