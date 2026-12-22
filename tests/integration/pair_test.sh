@@ -33,25 +33,38 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Build without the layer-by-layer noise, but show the build's own output when it fails: the inbox image
+# runs the unit tests while it builds, and only that output names the test that failed.
+build() {
+    local log
+    log=$(mktemp)
+    if ! docker build --progress=plain "$@" >"$log" 2>&1; then
+        cat "$log"
+        rm -f "$log"
+        fail "docker build failed (its output is above)"
+    fi
+    rm -f "$log"
+}
+
 engine=${1:-}
 inbox=${2:-}
 if [ -z "$engine" ]; then
     engine=media-importer-dev-engine:pair
     echo "building $engine from $root/engine"
-    docker build -q -t "$engine" "$root/engine" >/dev/null
+    build -t "$engine" "$root/engine"
     built+=("$engine")
 fi
 if [ -z "$inbox" ]; then
     inbox=media-importer-dev-inbox:pair
     echo "building $inbox from $root/inbox (runs its unit tests)"
-    docker build -q -t "$inbox" "$root/inbox" >/dev/null
+    build -t "$inbox" "$root/inbox"
     built+=("$inbox")
 fi
 alpine=${ALPINE_VERSION:-$(sed -n 's/^ARG ALPINE_VERSION=//p' "$root/engine/Dockerfile")}
 [ -n "$alpine" ] || fail "no ALPINE_VERSION default in $root/engine/Dockerfile"
 echo "building the stock control image on alpine:$alpine"
 printf 'ARG ALPINE_VERSION\nFROM alpine:${ALPINE_VERSION}\nRUN apk add --no-cache aria2 ca-certificates\n' |
-    docker build -q --build-arg "ALPINE_VERSION=$alpine" -t "$stock" - >/dev/null
+    build --build-arg "ALPINE_VERSION=$alpine" -t "$stock" -
 
 head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$secrets/aria2_rpc_secret"
 chmod 0644 "$secrets/aria2_rpc_secret"
