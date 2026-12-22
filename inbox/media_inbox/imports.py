@@ -61,14 +61,14 @@ def _duplicate(db, jid, files, gone=lambda row: False):
             if f.digest in videos:
                 return "duplicate"
             videos.add(f.digest)
-            rows = db.execute("""SELECT f.sha256_full, t.relative, t.device, t.inode, j.cleared
+            rows = db.execute("""SELECT f.sha256_full, j.cleared, t.relative, t.device, t.inode, t.size, t.mtime, t.ctime
                 FROM files f JOIN jobs j ON j.id=f.job_id
                 LEFT JOIN temporary_files t ON t.job_id=f.job_id AND t.source=f.path_in_job
                 WHERE f.size=? AND f.sha256_partial=? AND f.job_id!=? AND t.removed IS NULL""",
                               (f.size, f.partial, jid))
             if any(row[0] == f.digest and not _forgotten(row, gone) for row in rows):
                 return "duplicate"
-    for row in db.execute("""SELECT f.final_path, t.relative, t.device, t.inode, j.cleared
+    for row in db.execute("""SELECT f.final_path, j.cleared, t.relative, t.device, t.inode, t.size, t.mtime, t.ctime
             FROM files f JOIN jobs j ON j.id=f.job_id LEFT JOIN temporary_files t
             ON t.job_id=f.job_id AND t.source=f.path_in_job
             WHERE f.job_id!=? AND t.removed IS NULL AND f.final_path IS NOT NULL""", (jid,)):
@@ -131,10 +131,12 @@ class Imports:
 
     def _gone(self, row):
         """True when the file a record names is no longer at its Watch Later path: nothing is there,
-        or another file is. Anything that cannot be read counts as still there."""
+        or another file is. The file is the recorded one only when its whole identity matches, as for
+        a removal (`cleanup`): a file system may give a new file the inode number of a deleted one.
+        Anything that cannot be read counts as still there."""
         try:
             with _open(self.cleanup.root, row["relative"]) as (_, _, identity):
-                return identity[:2] != (row["device"], row["inode"])
+                return identity != tuple(row[3:8])
         except (FileNotFoundError, NotADirectoryError):
             return True
         except (OSError, Conflict):

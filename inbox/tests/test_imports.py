@@ -263,6 +263,10 @@ class ForgottenImport(Fixture, unittest.TestCase):
         target = self.temp / film.target
         target.unlink()
         target.write_bytes(b"the owner's own")             # not the file the inbox placed
+        # A file system may give the new file the deleted one's inode number: make the record say so.
+        with self.q._write() as db:
+            db.execute("UPDATE temporary_files SET device=?, inode=? WHERE job_id=?",
+                       (target.stat().st_dev, target.stat().st_ino, first))
         self.q.forget(first)
         second, copy = self.again()
         self.assertIsNone(self.imports.confirm(second, [copy]))
