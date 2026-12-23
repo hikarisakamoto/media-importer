@@ -5,7 +5,7 @@ All notable changes to this project are listed here.
 ## Unreleased
 
 First public import of the inbox, the engine and the command-line client, which so far ran privately.
-The first images are those of the release candidate `0.1.0-rc.1`.
+So far the only images are those of release candidates of 0.1.0.
 
 ### Changed
 
