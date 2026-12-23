@@ -304,8 +304,18 @@ curl -s -X POST https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ
 
 ### `GET /api/v1/status`
 
-Any signed-in caller. Reply `200 {"counts":{"<state>":<n>},"imports":{…},"limits":{…},"max_queue":<n>,
-"submissions_per_hour":<n>}`. `imports` is the import hold described under `/api/v1/imports/pause`.
+Any signed-in caller. Reply `200 {"counts":{"<state>":<n>},"imports":{…},"limits":{…},"storage":{…},
+"max_queue":<n>,"submissions_per_hour":<n>}`. `imports` is the import hold described under
+`/api/v1/imports/pause`.
+
+`storage` is the space of the downloads filesystem (`/data/downloads`), the one the page shows above the
+queue: `{"available_bytes":<n>,"total_bytes":<n>}`, whole bytes with `0 ≤ available_bytes ≤ total_bytes`.
+`available_bytes` is what an unprivileged process may still write there, so it leaves out any blocks the
+filesystem keeps for root; `total_bytes` is the filesystem's size. Neither is the staging cap
+(`MEDIA_DOWNLOADS_MAX_GIB`) nor the free-space floor (`MEDIA_MIN_FREE_GIB`), and reservations are not
+subtracted. When the folder cannot be read (missing, a symbolic link, an error, figures that make no
+sense) `storage` is `null` and the rest of the reply is unchanged. Only the downloads root is read, never
+the library, so the request wakes no library disk; no path or error text is ever sent.
 
 ```sh
 curl -s https://media.example.test/api/v1/status -H "Authorization: Bearer $TOKEN"

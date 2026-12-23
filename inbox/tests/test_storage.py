@@ -65,6 +65,59 @@ class ConfiguredLimits(unittest.TestCase):
             self.assertFalse(library.refresh())
 
 
+class Capacity(unittest.TestCase):
+    """The space readout: the downloads filesystem's own figures in bytes, or None."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "downloads").mkdir()
+        (self.root / "library").mkdir()
+        self.storage = Storage(Queue(self.root / "state"), Settings.from_env(GIVEN), self.root / "downloads")
+
+    def test_a_real_filesystem_gives_two_whole_byte_counts(self):
+        reading = self.storage.capacity()
+        self.assertEqual(set(reading), {"available_bytes", "total_bytes"})
+        self.assertTrue(all(type(value) is int for value in reading.values()))
+        self.assertTrue(0 <= reading["available_bytes"] <= reading["total_bytes"] > 0)
+
+    def test_available_excludes_root_reserve_and_ignores_cap_and_floor(self):
+        # 100 blocks of 4 KiB, 30 free of which 10 are kept for root. The configured cap (400 GiB), floor
+        # (5 GiB) and reservations play no part: the readout is the disk's, not the budget's.
+        fs = SimpleNamespace(f_blocks=100, f_bfree=30, f_bavail=20, f_frsize=4096, f_bsize=8192, f_flag=0)
+        with patch("media_inbox.storage.os.fstatvfs", return_value=fs):
+            self.assertEqual(self.storage.capacity(), {"available_bytes": 20 * 4096, "total_bytes": 100 * 4096})
+
+    def test_unreadable_or_nonsensical_figures_give_none(self):
+        for blocks, avail in ((0, 0), (10, 11), (10, -1)):
+            with self.subTest(blocks=blocks, avail=avail), patch(
+                    "media_inbox.storage.os.fstatvfs",
+                    return_value=SimpleNamespace(f_blocks=blocks, f_bavail=avail, f_frsize=4096)):
+                self.assertIsNone(self.storage.capacity())
+        with patch("media_inbox.storage.os.fstatvfs", side_effect=OSError(5, "I/O", str(self.root))):
+            self.assertIsNone(self.storage.capacity())
+
+    def test_a_missing_or_linked_root_gives_none(self):
+        (self.root / "downloads").rmdir()
+        self.assertIsNone(self.storage.capacity())
+        (self.root / "downloads").symlink_to(self.root / "library")
+        self.assertIsNone(self.storage.capacity())
+
+    def test_only_the_downloads_root_is_opened(self):
+        opened = []
+        real = os.open
+
+        def spy(path, *args, **kwargs):
+            opened.append(os.fspath(path))
+            return real(path, *args, **kwargs)
+
+        with patch("media_inbox.storage.os.open", side_effect=spy), \
+                patch("media_inbox.storage.os.statvfs", side_effect=AssertionError("path lookup")):
+            self.assertIsNotNone(self.storage.capacity())
+        self.assertEqual(opened, [str(self.root / "downloads")])
+
+
 class Reservations(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

@@ -375,6 +375,32 @@ class JobTests(unittest.TestCase):
         rpc.call.assert_called_once_with("changeGlobalOption", {
             "max-concurrent-downloads": "3", "max-overall-download-limit": "5000000"})
 
+    def test_status_reports_download_space_to_owner_and_devices(self):
+        from media_inbox.storage import Storage
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "downloads-CANARY"
+            root.mkdir()
+            settings = SimpleNamespace(max_job_gib=1, downloads_max_gib=1, min_free_gib=1)
+            self.api.storage = Storage(self.queue, settings, root)
+            fs = SimpleNamespace(f_blocks=1000, f_bavail=250, f_frsize=4096)
+            with patch("media_inbox.storage.os.fstatvfs", return_value=fs):
+                for actor in (self.device, Request(cookie=self.owner.cookie)):
+                    with self.subTest(actor=actor):
+                        status, body = self.api.handle(actor, "GET", "/api/v1/status")
+                        self.assertEqual(status, 200)
+                        self.assertEqual(body["storage"], {"available_bytes": 250 * 4096,
+                                                           "total_bytes": 1000 * 4096})
+                        self.assertNotIn(tmp, json.dumps(body))
+                self.assertEqual(self.api.handle(Request(), "GET", "/api/v1/status")[0], 401)
+            # A root that cannot be read is null, and the rest of the status still comes.
+            root.rmdir()
+            body = self.get("status")
+            self.assertIsNone(body["storage"])
+            self.assertEqual(body["counts"], {})
+            self.assertNotIn(tmp, json.dumps(body))
+        self.api.storage = None
+        self.assertIsNone(self.get("status")["storage"])
+
     def test_migration_drain_and_single_canary(self):
         def post(action, data=None, actor=self.owner):
             raw = b"" if data is None else json.dumps(data).encode()

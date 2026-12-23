@@ -19,5 +19,6 @@ button:disabled { opacity:.55 }
 .danger,#alert { color:#ffbd94 }
 label,small { color:#bfd1da }
 #notice { color:#87efcf }
-#notice:empty,#alert:empty,[hidden] { display:none }
+#space { color:#bfd1da }
+#notice:empty,#alert:empty,#space:empty,[hidden] { display:none }
 :focus-visible { outline:3px solid #ffcf84 }

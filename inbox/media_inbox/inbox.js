@@ -191,7 +191,7 @@ function reset() {
   owner = false;
   closeDetail();
   document.querySelectorAll("form").forEach(f => f.reset());
-  for (const id of ["jobs", "devices", "alert", "account", "current"]) $(id).replaceChildren();
+  for (const id of ["jobs", "devices", "alert", "account", "current", "space"]) $(id).replaceChildren();
   $("logout").hidden = $("home").hidden = $("owner").hidden = true;
   $("login").hidden = false;
   source();
@@ -452,6 +452,25 @@ async function refresh() {
   $("jobs").replaceChildren();
   if (!jobs.length) node($("jobs"), "p", "No jobs here. Use Add to queue a file.");
   jobs.forEach(card);
+  await space();
+}
+// The download disk's two figures from the status reply, both in GiB so they compare at a glance: one
+// decimal below 100 GiB, none above. Anything but two whole numbers with 0 ≤ available ≤ total > 0 (no
+// reply, an error, null) says the space is unavailable; the queue itself is not affected.
+const gib = n => { const v = n / 2**30; return `${v.toFixed(v < 99.95 ? 1 : 0)} GiB`; };
+function spaceText(storage) {
+  const available = storage?.available_bytes, total = storage?.total_bytes;
+  if (!Number.isSafeInteger(available) || !Number.isSafeInteger(total) || available < 0 || total <= 0 ||
+      available > total) return "Download disk: space unavailable";
+  return `Download disk: ${gib(available)} available of ${gib(total)}`;
+}
+let spaceRevision = 0;
+async function space() {
+  const request = ++spaceRevision, stamp = generation;
+  let storage = null;
+  try { ({storage} = await api("status")); } catch {}
+  // Not after a sign-out or a newer request: a 401 has already cleared the page.
+  if (request === spaceRevision && stamp === generation) $("space").textContent = spaceText(storage);
 }
 async function settings() {
   const status = await api("status");

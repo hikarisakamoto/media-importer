@@ -148,8 +148,9 @@ def _titles(db, rows):
 
 class Jobs:
     def __init__(self, auth, inputs, providers, settings, *, resolve=system_resolve, cleanup=None,
-                 driver=None, limits=None, health=None, torbox=None, organiser=None):
+                 driver=None, limits=None, health=None, torbox=None, organiser=None, storage=None):
         self.organiser = organiser
+        self.storage = storage
         self.torbox = torbox
         self.health = health
         self.auth, self.inputs, self.providers = auth, inputs, providers
@@ -282,6 +283,8 @@ class Jobs:
                 counts = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
             return 200, {"counts": counts, "imports": self.queue.maintenance(),
                          "limits": self.limits.get() if self.limits else None,
+                         # Bytes only, or null: never a path or an error (Storage.capacity).
+                         "storage": self.storage.capacity() if self.storage else None,
                          "max_queue": self.settings.max_queue,
                          "submissions_per_hour": self.settings.submissions_per_hour}
         match = JOB.fullmatch(path)

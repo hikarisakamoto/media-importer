@@ -96,6 +96,12 @@ So far the only images are those of release candidates of 0.1.0.
   title given at submission or the provider's file label. The job list and detail carry `"title"` for
   the owner's own session only, normalised to the title alphabet and cut to 120 characters; devices
   never get the field. Invariant 4 in `docs/invariants.md` states the exception.
+- The queue on the page shows the download disk's space, for the owner and for devices: "Download disk:
+  75.5 GiB available of 1863 GiB", always in GiB, or "space unavailable" when it cannot be read.
+  `GET /api/v1/status` carries `"storage":{"available_bytes":<n>,"total_bytes":<n>}`, or `null`: the
+  downloads filesystem's own figures (space an unprivileged process may still use, and its size), not the
+  staging cap or the free-space floor. Only the downloads root is read, never the library, and the reply
+  carries no path.
 
 ### Fixed
 
