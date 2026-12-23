@@ -75,7 +75,8 @@ def assemble(settings, root, state, *, api=None, relay=None):
     provider = (TorBox(inputs, driver, settings, secret=root / "providers", api=api,
                        relay=relay, resolve=_resolve) if enabled_provider else None)
     jobs = Jobs(auth, inputs, accepted, settings, resolve=_resolve, torbox=provider,
-                cleanup=cleanup, organiser=organiser, driver=driver, limits=limits, health=health)
+                cleanup=cleanup, organiser=organiser, driver=driver, limits=limits, health=health,
+                storage=storage)
     direct = Direct(inputs, driver)
     backup = Backup(queue, state, at=settings.backup_at, grace=settings.backup_grace)
 

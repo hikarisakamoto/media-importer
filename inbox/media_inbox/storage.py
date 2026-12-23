@@ -79,6 +79,30 @@ class Storage:
         except (OSError, Conflict):
             return False
 
+    def capacity(self):
+        """The downloads filesystem's size for a person to read, or None when it cannot be told.
+
+        `available_bytes` is what an unprivileged process may still write (`f_bavail`, so without the
+        blocks kept for root) and `total_bytes` the filesystem's size (`f_blocks`), both in bytes. They
+        are the disk's own figures, not the staging cap or the free-space floor. Only the downloads
+        root is opened (as a directory, not through a symbolic link): never the library, so reading
+        this wakes no library disk. Nothing of a failure is kept: no path, no error text.
+        """
+        try:
+            fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return None
+        try:
+            fs = os.fstatvfs(fd)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        available, total = fs.f_bavail * fs.f_frsize, fs.f_blocks * fs.f_frsize
+        if not (type(available) is int and type(total) is int and 0 <= available <= total and total > 0):
+            return None
+        return {"available_bytes": available, "total_bytes": total}
+
     def healthy(self):
         try:
             with self.queue._connection() as db:

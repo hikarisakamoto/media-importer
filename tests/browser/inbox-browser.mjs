@@ -64,6 +64,10 @@ browser.stdio[4].setEncoding("utf8").on("data", chunk => {
 const origin = "https://inbox.invalid";
 const hostile = "<img src=x onerror=alert(1)>";
 let name, limits = {max_concurrent:2, max_download_mbps:0};
+// The download disk as the status reply gives it, and that reply's status (503: the disk cannot be read).
+const storage = {available_bytes:75 * 2**30 + 2**29, total_bytes:1863 * 2**30};
+const shownSpace = "Download disk: 75.5 GiB available of 1863 GiB";
+let statusCode = 200;
 // Watch Later files: playback unknown, active, falsy but not false, then two that may be removed.
 const lure = `Films/"&amp;'</article><button>Remove file</button><script>document.title="x"</script>.mkv`;
 let watch = [
@@ -141,7 +145,11 @@ async function fixture({requestId, request}) {
         break;
       }
       case "/api/v1/healthz": responseCode = 503; data = {ready:false, reasons:["egress", "unknown-check"]}; break;
-      case "/api/v1/status": data = {imports:{paused:false}, limits}; break;
+      case "/api/v1/status":
+        if (!name) responseCode = 401;
+        else if (statusCode !== 200) { responseCode = statusCode; data = {error:"unavailable"}; }
+        else data = {imports:{paused:false}, limits, storage};
+        break;
       case "/api/v1/settings/limits": limits = JSON.parse(request.postData); break;
       case "/api/v1/devices": data = request.method === "GET" ? {devices:[]} : {token:"CANARY-issued"}; break;
       case "/api/v1/cleanup/items":
@@ -281,6 +289,7 @@ try {
   assert.equal(await js(`$("alert").textContent`),
     "Needs attention: network filter (egress), unknown-check. Downloads may wait until the owner fixes it.");
   assert.equal(await js(`document.querySelector("progress").value`), 510);
+  assert.equal(await js(`$("space").textContent`), shownSpace);
   assert.deepEqual(await audit("queue with progress"), []);
   // Sizes: one function, unit by magnitude, a dash when the size is unknown.
   for (const [bytes, text] of [[0, "0 bytes"], [1, "1 byte"], [1023, "1023 bytes"], [1024, "1.0 KiB"],
@@ -288,6 +297,28 @@ try {
       [40 * 2**30, "40.0 GiB"], [3 * 2**40, "3.0 TiB"], [null, "–"], [undefined, "–"], [NaN, "–"], [-1, "–"],
       ["5", "–"]])
     assert.equal(await js(`size(${bytes === undefined ? "undefined" : Number.isNaN(bytes) ? "NaN" : JSON.stringify(bytes)})`), text, String(bytes));
+  // The download disk: always GiB, one decimal below 100; anything but 0 <= available <= total > 0 in whole
+  // bytes reads as unavailable, never as NaN or a made-up zero.
+  const unavailable = "Download disk: space unavailable";
+  for (const [reading, text] of [[{available_bytes:0, total_bytes:2**30}, "Download disk: 0.0 GiB available of 1.0 GiB"],
+      [{available_bytes:2**29, total_bytes:100 * 2**30}, "Download disk: 0.5 GiB available of 100 GiB"],
+      [{available_bytes:Math.round(99.96 * 2**30), total_bytes:4 * 2**40}, "Download disk: 100 GiB available of 4096 GiB"],
+      [{available_bytes:2**30, total_bytes:2**30}, "Download disk: 1.0 GiB available of 1.0 GiB"],
+      [null, unavailable], [undefined, unavailable], [{}, unavailable], [{available_bytes:2, total_bytes:1}, unavailable],
+      [{available_bytes:0, total_bytes:0}, unavailable], [{available_bytes:-1, total_bytes:1}, unavailable],
+      [{available_bytes:"1", total_bytes:"2"}, unavailable], [{available_bytes:0.5, total_bytes:2}, unavailable],
+      [{available_bytes:1, total_bytes:2**60}, unavailable]])
+    assert.equal(await js(`spaceText(${reading === undefined ? "undefined" : JSON.stringify(reading)})`), text,
+      JSON.stringify(reading));
+  // A status reply that fails says so on the readout alone: no notice, and the queue is listed as before.
+  statusCode = 503;
+  await js(`$("refresh").click()`);
+  await until(`$("space").textContent === ${JSON.stringify(unavailable)}`);
+  assert.deepEqual(await js(`[$("notice").textContent, $("jobs").children.length]`), ["", jobList.length]);
+  assert.deepEqual(await audit("queue without disk figures"), []);
+  statusCode = 200;
+  await js(`$("refresh").click()`);
+  await until(`$("space").textContent === ${JSON.stringify(shownSpace)}`);
   const cardText = id => js(`$("jobs").children[${jobList.findIndex(job => job.id === id)}].textContent`);
   assert.ok((await cardText("B")).includes("510 bytes of 1000 bytes"));
   assert.ok((await cardText("D")).includes("1.5 KiB of 40.0 GiB"));
@@ -624,9 +655,12 @@ try {
   const ownerCleanup = requests.filter(r => r.url.includes("/cleanup/")).length;
   await js(`$("close").click(); $("logout").click()`);
   await until(`!$("login").hidden`);
+  assert.equal(await js(`$("space").textContent`), "");
   assert.equal(await js(setupOffered), false);
   await js(`$("access").value="token"; $("secret").value="CANARY-device"; $("login").requestSubmit()`);
   await until(`$("jobs").children.length === ${jobList.length}`);
+  // A device reads the same disk figures as the owner.
+  await until(`$("space").textContent === ${JSON.stringify(shownSpace)}`);
   assert.equal(await js(`$("owner").hidden && !$("jobs").textContent.includes("Inspect")`), true);
   assert.deepEqual(await buttons("E"), []);
   assert.deepEqual((await heads()).map(([head]) => head), ["auto · direct · Needs a check", "auto · direct · Needs a check",
@@ -676,7 +710,7 @@ try {
   assert.ok(submissions().at(-1).postData.includes("CANARY-share"));
   assert.ok(requests.every(r => !r.url.includes("CANARY") && !r.postData?.includes("CANARY-stream")));
   assert.deepEqual(errors, []);
-  console.log(`360px Chromium: ${vectors.length} local stream checks, confirmation, hosted matches, share, roles, queue, labels, controls, Watch Later cleanup, setup, expiry and 10 phone-width audits passed`);
+  console.log(`360px Chromium: ${vectors.length} local stream checks, confirmation, hosted matches, share, roles, queue, labels, controls, Watch Later cleanup, setup, expiry and 11 phone-width audits passed`);
 } finally {
   clearTimeout(timer);
   if (browser.exitCode === null && !browser.signalCode) {
