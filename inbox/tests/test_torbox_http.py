@@ -3,7 +3,8 @@ are replaced by recorders, so nothing is resolved and nothing is dialled. Every 
 made up here.
 
     api = Transport(gate)                      # gate() -> bool
-    status, retry_after, body = api(target, headers)
+    status, retry_after, body = api(target, headers)          # a read
+    status, retry_after, body = api(target, headers, form)    # the one write
 """
 
 import contextlib
@@ -17,7 +18,7 @@ from unittest.mock import patch
 
 from media_inbox import security
 from media_inbox.direct import Held, Rejected
-from media_inbox.torbox_http import Transport
+from media_inbox.torbox_http import BOUNDARY, Transport
 
 MIB = 1 << 20
 KEY = "canary-fixture-key-0123456789"
@@ -31,6 +32,8 @@ ITEM = ONE + "id=7"
 LINK = "/v1/api/torrents/requestdl?"
 RESOLVE = LINK + "torrent_id=42&file_id=3&token=" + KEY
 PERMITTED = ((CATALOGUE, BEARER), (ITEM, BEARER), (ONE + "id=" + "9" * 19, BEARER), (RESOLVE, {}))
+CREATE = "/v1/api/torrents/createtorrent"
+FORM = {"magnet": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "add_only_if_cached": "true"}
 BODY = b'{"success":true,"data":[]}'
 UNSET = object()
 
@@ -209,6 +212,63 @@ class TransportCase(unittest.TestCase):
             for headers in (BEARER, {}):
                 with self.subTest(target=str(target).replace(KEY, "<key>"), bearer=bool(headers)):
                     self.refused(target, dict(headers))
+
+    # -- the one write: add a torrent by its info hash, only if the provider already holds it ----
+
+    def test_the_add_is_one_fixed_form_posted_to_the_fixed_api(self):
+        self.assertEqual(self.api(CREATE, dict(BEARER), dict(FORM)), (200, None, BODY))
+        (method, target, body, headers, extra), = self.wires[-1].sent
+        self.assertEqual((method, target, extra, self.asked[-1].origin), ("POST", CREATE, {}, ORIGIN))
+        self.assertEqual(headers, {**BEARER, "Content-Type": "multipart/form-data; boundary=" + BOUNDARY})
+        self.assertEqual(body, (
+            f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="magnet"\r\n\r\n{FORM["magnet"]}\r\n'
+            f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="add_only_if_cached"\r\n\r\ntrue\r\n'
+            f"--{BOUNDARY}--\r\n").encode())
+        self.assertNotIn(BOUNDARY.encode(), body.replace(b"--" + BOUNDARY.encode(), b""))
+        self.assertEqual(self.wires[-1].closed, 1)
+
+    def test_no_other_form_is_posted(self):
+        magnet = FORM["magnet"]
+        forms = ({}, {"magnet": magnet}, {"add_only_if_cached": "true"}, dict(FORM, add_only_if_cached="false"),
+                 dict(FORM, add_only_if_cached=True), dict(FORM, add_only_if_cached="True"),
+                 dict(FORM, as_queued="true"), dict(FORM, seed="1"), dict(FORM, name="x"), dict(FORM, file="x"),
+                 dict(FORM, magnet=magnet.upper()), dict(FORM, magnet=magnet[:-1]), dict(FORM, magnet=magnet + "0"),
+                 dict(FORM, magnet=magnet + "&dn=name"), dict(FORM, magnet=magnet + "&tr=udp://tracker.example.org"),
+                 dict(FORM, magnet=magnet + "\r\n--" + BOUNDARY), dict(FORM, magnet="https://files.example.org/a.torrent"),
+                 dict(FORM, magnet=magnet.replace("btih", "btmh")), dict(FORM, magnet=magnet.encode()),
+                 dict(FORM, magnet=None), list(FORM.items()), "magnet=" + magnet, b"", 7)
+        for form in forms:
+            with self.subTest(form=str(form)[:60]):
+                with self.assertRaises(Rejected):
+                    self.api(CREATE, dict(BEARER), form)
+        for target in (CREATE + "?", CREATE + "?add_only_if_cached=false", CREATE + "/", CREATE.upper(),
+                       "/v1/api/torrents/asynccreatetorrent", "/v1/api/torrents/controltorrent", CATALOGUE, ITEM,
+                       RESOLVE, "/v1/api/webdl/createwebdownload", "https://api.torbox.app" + CREATE):
+            with self.subTest(target=target.replace(KEY, "<key>")):
+                with self.assertRaises(Rejected):
+                    self.api(target, dict(BEARER), dict(FORM))
+        for headers in ({}, {"Authorization": "Bearer "}, {"Authorization": KEY}, dict(BEARER, Cookie="a=b"),
+                        {"authorization": "Bearer " + KEY}):
+            with self.subTest(headers=sorted(headers)):
+                with self.assertRaises(Rejected):
+                    self.api(CREATE, headers, dict(FORM))
+        with self.assertRaises(Rejected):
+            self.api(CREATE, dict(BEARER))           # the route without its form
+        self.assertEqual((self.asked, self.wires), ([], []))
+
+    def test_the_add_is_gated_and_its_reply_bounded_like_a_read(self):
+        self.open = False
+        with self.assertRaises(Held):
+            self.api(CREATE, dict(BEARER), dict(FORM))
+        self.assertEqual((self.asked, self.wires), ([], []))
+        self.open = True
+        for reply in (Reply(302, b"", ("Location", "https://files.example.org/x")),
+                      Reply(200, BODY, ("Content-Encoding", "gzip")), Reply(200, b"x" * (MIB + 1))):
+            self.reply = reply
+            with self.assertRaises(Rejected):
+                self.api(CREATE, dict(BEARER), dict(FORM))
+        self.reply = Reply(404, b'{"success":false,"error":"DOWNLOAD_NOT_CACHED"}')
+        self.assertEqual(self.api(CREATE, dict(BEARER), dict(FORM))[0], 404)
 
     def test_other_download_requests_are_rejected(self):
         token = "&token=" + KEY

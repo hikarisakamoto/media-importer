@@ -458,8 +458,10 @@ try {
     }
   }
   assert.equal(requests.length, baseline);
-  await js(`$("paste").value="https://example.org/%70layback/CANARY-stream"; $("send").click()`);
+  // A stream route is not a file link, escaped or not; nothing is sent. (A playback link is: see below.)
+  await js(`$("paste").value="https://example.org/%73tream/CANARY-stream"; $("send").click()`);
   await until(`$("notice").textContent.includes("direct HTTPS")`);
+  assert.equal(requests.length, baseline);
   for (const text of ["CANARY-stream", vectors[1].input, vectors[0].input]) {
     const before = requests.length;
     await js(`$("kind").value="stream"; source(); $("paste").value=${JSON.stringify(text)}; $("send").click()`);
@@ -532,7 +534,8 @@ try {
   await until(`$("notice").textContent === "Queued."`);
   assert.equal(JSON.parse(requests.findLast(r => r.url.endsWith("/jobs") && r.method==="POST").postData).category, "movie");
   // A hosted wrapper pasted under the default Direct source: one click asks for matches with an empty POST and
-  // compares digests on the device. One exact row queues its numeric pair at once; two rows queue nothing.
+  // compares digests on the device. One exact row queues its numeric pair at once, and the link stays on the
+  // device. With two rows or none, the link itself goes to the inbox, which reads the torrent it plays.
   const matched = () => requests.filter(r => r.url === `${origin}/api/v1/torbox/matches`);
   const jobPosts = () => requests.filter(r => r.url === `${origin}/api/v1/jobs` && r.method === "POST");
   const waitFor = async (check, label) => {
@@ -545,8 +548,8 @@ try {
   const unique = [{item:1,file:5,size:30,digest:singleDigest}, {item:2,file:0,size:40,digest:lanternDigest}];
   const duplicate = [...unique, {item:3,file:7,size:50,digest:lanternDigest}];
   const hosted = async who => {
-    for (const [files, queues] of [[unique, true], [duplicate, false], [[], false]]) {
-      const label = `${who} ${queues ? "unique" : "duplicate"}`;
+    for (const [files, local] of [[unique, true], [duplicate, false], [[], false]]) {
+      const label = `${who} ${local ? "unique" : files.length ? "duplicate" : "none"}`;
       matchFiles = files;
       jobStatus = 201;
       await js(`document.querySelector("[data-tab=add]").click()`);
@@ -554,23 +557,57 @@ try {
       const before = requests.length, asked = matched().length, queued = jobPosts().length;
       await js(`$("notice").textContent=""; $("paste").value=${JSON.stringify(wrapper)}; $("send").click()`);
       await waitFor(() => matched().length === asked + 1, `${label}: no match lookup`);
-      if (queues) {
-        await waitFor(() => jobPosts().length === queued + 1, `${label}: not queued`);
-        await until(`$("notice").textContent === "Queued."`);
-        const post = jobPosts().at(-1);
-        assert.ok(requests.indexOf(matched().at(-1)) < requests.indexOf(post), label);
-        assert.deepEqual(JSON.parse(post.postData).source, {type:"torbox",kind:"torrent",item:2,file:0}, label);
-      } else {
-        await until(files.length ? `$("notice").textContent.includes("unique")` : `$("notice").textContent.includes("latest 50")`);
-        assert.equal(jobPosts().length, queued, label);
-        assert.notEqual(await js(`$("notice").textContent`), "Queued.", label);
-      }
+      await waitFor(() => jobPosts().length === queued + 1, `${label}: not queued`);
+      await until(`$("notice").textContent === "Queued."`);
+      const post = jobPosts().at(-1);
+      assert.ok(requests.indexOf(matched().at(-1)) < requests.indexOf(post), label);
       const sent = requests.slice(before);
       assert.equal(sent.filter(r => r.url.includes("/torbox/")).length, 1, label);
       assert.ok(matched().slice(asked).every(r => r.method === "POST" && !r.hasPostData && r.postData === undefined), label);
-      for (const secret of [wrapper, "Lantern", "elfmagic", lanternDigest])
-        assert.ok(sent.every(r => !JSON.stringify(r).includes(secret)), `${label}: sent ${secret.slice(0, 12)}`);
+      if (local) {
+        assert.deepEqual(JSON.parse(post.postData), {category:"auto", source:{type:"torbox",kind:"torrent",item:2,file:0}}, label);
+        for (const secret of [wrapper, "Lantern", "elfmagic", lanternDigest])
+          assert.ok(sent.every(r => !JSON.stringify(r).includes(secret)), `${label}: sent ${secret.slice(0, 12)}`);
+      } else {
+        assert.deepEqual(JSON.parse(post.postData), {category:"auto", url:wrapper}, label);
+        assert.ok(sent.filter(r => r !== post).every(r => !JSON.stringify(r).includes("Lantern")), label);
+      }
+      assert.equal(await js(`$("paste").value`), "", label);
     }
+    // A playback link that carries no file name asks for no matches: the inbox reads it.
+    const opaque = "https://aiostreams.elfhosted.com/playback/INVENTED-chunk/second-chunk?name=Lantern";
+    const comet = "https://comet.invalid/INVENTED-settings/playback/0123456789abcdef0123456789abcdef01234567/0/8/1/3?name=Lantern";
+    for (const link of [opaque, comet]) {
+      jobStatus = 201;
+      await js(`document.querySelector("[data-tab=add]").click()`);
+      const asked = matched().length, queued = jobPosts().length;
+      await js(`$("notice").textContent=""; $("paste").value=${JSON.stringify(link)}; $("send").click()`);
+      await waitFor(() => jobPosts().length === queued + 1, `${who}: link not sent`);
+      await until(`$("notice").textContent === "Queued."`);
+      assert.deepEqual(JSON.parse(jobPosts().at(-1).postData), {category:"auto", url:link});
+      assert.equal(matched().length, asked);
+    }
+    // The inbox's refusals are shown in words; nothing is queued and the field is cleared.
+    for (const [reason, words] of [["not-cached", "not in your TorBox list"], ["link-unreadable", "could not read which torrent"],
+                                   ["link-unreachable", "did not answer"]]) {
+      jobStatus = 422;
+      jobReply = {error:"unsupported", reason};
+      await js(`document.querySelector("[data-tab=add]").click()`);
+      await js(`$("notice").textContent=""; $("paste").value=${JSON.stringify(opaque)}; $("send").click()`);
+      await until(`$("notice").textContent.includes(${JSON.stringify(words)})`);
+      assert.equal(await js(`$("notice").textContent.includes(${JSON.stringify("(" + reason + ")")})`), true);
+      assert.equal(await js(`$("paste").value`), "");
+    }
+    jobStatus = 201;
+    // Other stream routes are still not file links.
+    for (const link of ["https://files.invalid/stream/CANARY.mkv", "https://files.invalid/play/CANARY"]) {
+      const queued = jobPosts().length;
+      await js(`document.querySelector("[data-tab=add]").click()`);
+      await js(`$("notice").textContent=""; $("paste").value=${JSON.stringify(link)}; $("send").click()`);
+      await until(`$("notice").textContent.includes("direct HTTPS file link")`);
+      assert.equal(jobPosts().length, queued);
+    }
+    await js(`$("submit").reset(); source()`);
   };
   await hosted("owner");
   assert.deepEqual(await audit("add"), []);

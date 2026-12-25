@@ -1,4 +1,9 @@
-"""Read-only TorBox transport. No ambient proxies, redirects or persistent sessions."""
+"""TorBox transport: three fixed reads and one fixed write. No ambient proxies, redirects or
+persistent sessions.
+
+The write adds a torrent to the account by its info hash, and only when the provider already holds
+it (`add_only_if_cached`). The form has those two fields with exactly those shapes; nothing else
+can be posted."""
 
 import http.client
 import re
@@ -10,19 +15,28 @@ from .direct import Held, Rejected
 
 API = security.parse("https://api.torbox.app/", security.Policy())
 MAX_BODY = 1 << 20
+CREATE = "/v1/api/torrents/createtorrent"
+BOUNDARY = "media-inbox-form-boundary"  # cannot occur in a form of hex digits, "magnet:?xt=urn:btih:" and "true"
 
 
-def _permitted(target, headers):
+def _bearer(headers):
+    return (set(headers) == {"Authorization"} and isinstance(headers["Authorization"], str)
+            and re.fullmatch(r"Bearer [!-~]{1,2048}", headers["Authorization"]))
+
+
+def _permitted(target, headers, form=None):
     if not isinstance(target, str) or len(target) > 4096 or not isinstance(headers, dict):
         return False
+    if form is not None or target.partition("?")[0] == CREATE:
+        return (target == CREATE and isinstance(form, dict) and set(form) == {"magnet", "add_only_if_cached"}
+                and isinstance(form["magnet"], str)
+                and re.fullmatch(r"magnet:\?xt=urn:btih:[0-9a-f]{40}", form["magnet"])
+                and form["add_only_if_cached"] == "true" and _bearer(headers))
     path, _, query = target.partition("?")
     # The account's newest items, or one item by its number: each route takes one fixed query.
     listing = {"/v1/api/torrents/mylist": r"limit=50", "/v1/api/torrents/myitem": r"id=[0-9]{1,19}"}
     if path in listing:
-        return (re.fullmatch(listing[path], query)
-                and set(headers) == {"Authorization"}
-                and isinstance(headers["Authorization"], str)
-                and re.fullmatch(r"Bearer [!-~]{1,2048}", headers["Authorization"]))
+        return re.fullmatch(listing[path], query) and _bearer(headers)
     if path != "/v1/api/torrents/requestdl" or headers:
         return False
     try:
@@ -35,12 +49,18 @@ def _permitted(target, headers):
             and all(re.fullmatch(r"[0-9]{1,19}", params[k]) for k in ("torrent_id", "file_id")))
 
 
+def _multipart(form):
+    parts = "".join(f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+                    for name, value in form.items())
+    return (parts + f"--{BOUNDARY}--\r\n").encode("ascii")
+
+
 class Transport:
     def __init__(self, gate):
         self.gate = gate
 
-    def __call__(self, target, headers):
-        if not _permitted(target, headers):
+    def __call__(self, target, headers, form=None):
+        if not _permitted(target, headers, form):
             raise Rejected("unsafe-source")
         if self.gate() is not True:
             raise Held
@@ -49,7 +69,11 @@ class Transport:
             raise Held
         conn = security.connection(vetted)
         try:
-            conn.request("GET", target, headers=headers)
+            if form is None:
+                conn.request("GET", target, headers=headers)
+            else:
+                conn.request("POST", target, body=_multipart(form), headers={
+                    **headers, "Content-Type": f"multipart/form-data; boundary={BOUNDARY}"})
             with conn.getresponse() as r:
                 lengths = r.headers.get_all("Content-Length", [])
                 codings = r.headers.get_all("Transfer-Encoding", [])

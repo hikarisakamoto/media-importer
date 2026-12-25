@@ -55,13 +55,17 @@ the hop is refused with the code `address` before any connection is made to it.
 pass on every update.
 
 **Test.** `inbox/tests/test_security.py` (`test_dials_only_vetted_addresses`,
-`test_dns_change_between_hops`).
+`test_dns_change_between_hops`). The one request for a pasted add-on link goes through the same parse,
+lookup and pin: `inbox/tests/test_addon.py` (`test_one_request_to_the_vetted_host_and_nothing_followed`,
+`test_a_private_or_unknown_host_is_refused_before_any_request`).
 
 ## 4. No URL or provider text in state, logs or replies; a normalised title for the owner alone
 
 **Rule.** Errors and log lines carry fixed codes, never a link, a name or the provider's text. No reply
 carries a link, and only the owner's replies carry names (below). A direct link is stored only
-encrypted; a provider job stores its item and file numbers. The only names stored in the clear are the
+encrypted; a provider job stores its item and file numbers. A stream add-on's playback link is not
+stored at all: it is read, in memory, into those two numbers, and neither it, the address its host
+redirects to nor the torrent's hash is written anywhere. The only names stored in the clear are the
 title typed at submission and, when `IMPORT_AUTO_ACCEPT=true`, the provider's file label written over it
 (both `jobs.title_hint`), and the library paths of a job's planned or placed files (`files.final_path`,
 and `temporary_files.relative` once placed).
@@ -93,7 +97,9 @@ default request log is switched off because it would print the request line. A s
 listing the same job gets no `title`.
 
 **Test.** `inbox/tests/test_direct.py` (`test_nothing_secret_reaches_state_text_or_errors`) and
-`inbox/tests/test_security.py` (`test_error_never_contains_the_url`). For the title,
+`inbox/tests/test_security.py` (`test_error_never_contains_the_url`). For an add-on link,
+`inbox/tests/test_server.py` (`test_an_addon_link_is_queued_as_the_provider_item_it_plays`) and
+`inbox/tests/test_torbox.py` (class `Locate`, which also checks that a lookup logs nothing). For the title,
 `inbox/tests/test_server.py`: `test_titles_go_to_the_owner_session_alone`,
 `test_hostile_stored_titles_come_out_normalised_and_capped`,
 `test_a_job_without_a_title_shows_nothing_of_its_link` and

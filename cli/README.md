@@ -124,11 +124,22 @@ Stremio or ElfHosted host (`stremio.com`, `strem.fun`, `elfhosted.com`), or with
 media-add -c movie https://example.org/files/film.mkv
 ```
 
-`mimport [LINK | -]` takes one "Copy video download link" link from Stremio, of the form
-`https://aiostreams.elfhosted.com/playback/.../elfmagic/<filename>`. It computes the SHA-256 of the file name
-locally (Node.js), asks the inbox for the files of the latest 50 TorBox items, and queues the one file whose name
-matches. If no file or more than one file matches, it queues nothing. Without an argument it asks with a hidden
-prompt, or reads stdin.
+`mimport [LINK | -]` takes one playback link copied in Stremio ("Copy video download link" or "Copy stream
+link") and queues the file it plays. The link never leaves this machine; what the inbox gets is numbers and
+digests. Without an argument it asks with a hidden prompt, or reads stdin. It works in this order:
+
+1. A link of the form `https://aiostreams.elfhosted.com/playback/.../elfmagic/<filename>` carries a file
+   name. `mimport` computes the SHA-256 of that name locally (Node.js), asks the inbox for the files of the
+   latest 50 TorBox items, and queues the one file whose name matches.
+2. Otherwise it reads the torrent the link plays: its info hash, from the link itself or, for an https link
+   with a `playback` path segment that holds none, from the address the link's host redirects to. That
+   host is asked **once, by this machine**, with `curl`: no token, no cookie, and the redirect is read, not
+   followed. The inbox then gets the hash, with the digest of the file name and the season and episode
+   when the redirect names them, finds the torrent in the TorBox account (or adds it there if TorBox
+   already holds it) and queues it. When the link does not settle which file of a pack is meant, the job
+   waits for the owner to choose the file on the inbox page.
+
+If the link names no torrent, nothing is sent to the inbox.
 
 ```bash
 mimport                          # paste at the hidden prompt

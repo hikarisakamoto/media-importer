@@ -21,6 +21,18 @@
 // digest leaves the function: the page compares it with digests of names it already has. The command line
 // below never calls it, so neither a name nor a digest is ever printed. Requires Web Crypto in a secure context.
 //
+// globalThis.streamTorrent(text) resolves to what a stream add-on's playback link, or the address its
+// host redirects to, says about the torrent it plays, as a fixed-form string, or to the empty string:
+//     hash <40 lower-case hex digits> [name <SHA-256 of the file name>] [episode <season> <episode>]
+// The hash is the one path segment of 40 hex digits; a text with none, or with two that differ, gives
+// the empty string. "name" is given when exactly one query value or last path segment is a video file
+// name, "episode" when the path holds one "s<season>e<episode>" segment or ends, after "playback" and
+// the hash, in service, file index, season and episode. It decides exactly as the inbox's own reader
+// (inbox/media_inbox/addon.py); tests/vectors/torrent_link_vectors.json holds the cases for both. The
+// text is never requested, stored or logged here. globalThis.streamPlayback(text) resolves to true for
+// an https link with a "playback" path segment: the one kind of link whose host a client may ask, once
+// and without following the answer, where it redirects to.
+//
 // Stricter than the reference: duplicate JSON keys, non-ASCII digits, non-canonical base64, an invalid
 // hash, index or item anywhere, a hash and an index from different places, two sources that disagree, and
 // an AIOStreams fileInfo that holds both "index" and "fileIndex" all give the empty string. Inflate and JSON parsing are done here, with fixed bounds, so the page and
@@ -489,6 +501,85 @@
       return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
     } catch {
       return "";  // fail closed, with nothing that could hold data
+    }
+  };
+
+  // Python's unquote(errors="strict") on ASCII text: escapes become bytes, the bytes must be UTF-8, and
+  // a "%" that starts no escape stays as written.
+  function decoded(text) {
+    return text.replace(/(?:%[0-9A-Fa-f]{2})+/g, run =>
+      new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(run.slice(1).split("%"), hex => parseInt(hex, 16))));
+  }
+
+  // The parts of a link the torrent reader uses, as Python's urlsplit and parse_qsl give them.
+  function pieces(text) {
+    if (typeof text !== "string" || !text || text.length > MAX_INPUT || /[^\x21-\x7e]/.test(text)) return null;
+    let query = text.split("#")[0];
+    query = query.includes("?") ? query.slice(query.indexOf("?") + 1) : "";
+    // An http(s) address with a host, or a redirect address relative to its host; it is only read.
+    if (text.startsWith("//") || !(text.startsWith("/") || /^https?:\/\/[^/?#]/i.test(text))) return null;
+    const fields = query ? query.split("&") : [];
+    if (fields.length > 32) return null;
+    const values = [];
+    for (const field of fields) {
+      const cut = field.indexOf("=");
+      if (cut < 0 || cut === field.length - 1) continue;  // no value: skipped unread, like a blank one
+      decoded(field.slice(0, cut).replace(/\+/g, " "));
+      values.push(decoded(field.slice(cut + 1).replace(/\+/g, " ")));
+    }
+    const url = split(text);
+    return { url, values, segments: url.path.split("/").slice(1).map(decoded) };
+  }
+
+  async function sha256(text) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  globalThis.streamTorrent = async function (text) {
+    try {
+      const found = pieces(text);
+      if (!found) return "";
+      const { values, segments } = found;
+      const hashes = new Set(segments.filter(part => /^[0-9A-Fa-f]{40}$/.test(part)).map(part => part.toLowerCase()));
+      if (hashes.size !== 1) return "";
+      const names = new Set();
+      for (const value of values.concat(segments.slice(-1))) {
+        const name = value.normalize("NFC");
+        const size = new TextEncoder().encode(name).length;
+        if (size && size <= 255 && !UNPRINTABLE.test(name) && !/[/\\]/.test(name) && VIDEO.test(name))
+          names.add(await sha256(name));
+      }
+      const episodes = new Set();
+      const numbered = (season, number) => {
+        if (Number(season) <= 99 && Number(number) >= 1 && Number(number) <= 999)
+          episodes.add(Number(season) + " " + Number(number));
+      };
+      for (const part of segments) {
+        const match = /^s([0-9]{1,2})e([0-9]{1,3})$/i.exec(part);
+        if (match) numbered(match[1], match[2]);
+      }
+      const at = segments.map((part, i) => part.toLowerCase() === "playback" ? i : -1).filter(i => i >= 0);
+      const tail = at.length === 1 ? segments.slice(at[0] + 1) : [];
+      if (tail.length === 5 && /^[0-9A-Fa-f]{40}$/.test(tail[0]) && /^[0-9]{1,2}$/.test(tail[3]) &&
+          /^[0-9]{1,3}$/.test(tail[4])) numbered(tail[3], tail[4]);
+      const words = ["hash " + [...hashes][0]];
+      if (names.size === 1) words.push("name " + [...names][0]);
+      if (episodes.size === 1) words.push("episode " + [...episodes][0]);
+      const hint = words.join(" ");
+      return /^hash [0-9a-f]{40}(?: name [0-9a-f]{64})?(?: episode [0-9]{1,2} [0-9]{1,3})?$/.test(hint) ? hint : "";
+    } catch {
+      return "";  // fail closed, with nothing that could hold data
+    }
+  };
+
+  globalThis.streamPlayback = async function (text) {
+    try {
+      const found = pieces(text);
+      return Boolean(found) && found.url.scheme === "https" && /^https:\/\/[^/?#@]+(?:[/?#]|$)/i.test(text) &&
+        found.segments.some(part => part.toLowerCase() === "playback");
+    } catch {
+      return false;
     }
   };
 

@@ -13,8 +13,9 @@ from unittest.mock import Mock, patch
 from urllib.parse import quote
 
 from media_inbox import security
+from media_inbox.addon import Hint
 from media_inbox.aria2 import Driver
-from media_inbox.db import Conflict, Duplicate, Queue
+from media_inbox.db import Capacity, Conflict, Duplicate, Queue
 from media_inbox.direct import Held, Probe, Rejected, Retry
 from media_inbox.inputs import Inputs
 from media_inbox.relay import Relay, surrogate
@@ -907,3 +908,223 @@ class Window(unittest.TestCase):
         self.assertNotIn("canary", repr(caught.exception))
         self.assertIsNone(caught.exception.__cause__)
         self.assertEqual(self.closed, 9)
+
+
+INFOHASH = "0123456789abcdef0123456789abcdef01234567"
+PASTED = "https://aio.example.org/playback/opaque-canary/second-canary?name=Show"
+EPISODE3 = "Pack/Show.S01E03.1080p.WEB-canary.mkv"
+
+
+class Locate(unittest.TestCase):
+    """A pasted add-on link, or what a client read from one, to the provider item and file."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        secret = self.root / "providers"
+        secret.write_text(f'[torbox]\napi_key="{KEY}"')
+        secret.chmod(0o600)
+        self.now = 1700000000
+        self.q = Queue(self.root / "db", clock=lambda: self.now, jitter=lambda: 0)
+        self.driver = Driver(self.q, Mock(), gate=lambda *_: True, incoming=self.root,
+                             storage=Mock(maximum=100), clock=self.q.clock)
+        self.pack = dict(id=7, hash=INFOHASH, download_finished=True, files=[
+            {"id": 4, "name": "Pack/Show.S01E02.1080p.WEB-canary.mkv", "size": 30},
+            {"id": 5, "name": EPISODE3, "size": 31},
+            {"id": 6, "name": "Pack/notes-canary.txt", "size": 3}])
+        self.rows, self.created, self.calls = [self.pack], None, []
+        self.api = Mock(side_effect=self.reply)
+        self.where = f"https://comet.example.org/settings-canary/playback/{INFOHASH}/0/8/1/3?name=Show"
+        self.send = Mock(side_effect=lambda method, source, headers: Probe(302, {"location": self.where}))
+        self.worker = TorBox(Inputs(self.q), self.driver, Settings.from_env(ENV), relay=Mock(), secret=secret,
+                             api=self.api, resolve=lambda *_: ["9.9.9.9"], send=self.send)
+        self.out = io.StringIO()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(contextlib.redirect_stderr(self.out))
+        stack.enter_context(contextlib.redirect_stdout(self.out))
+
+    def tearDown(self):
+        self.assertEqual(self.out.getvalue(), "")  # a lookup writes nothing, whatever its outcome
+        self.assertEqual(self.q.pending(), [])     # and it queues nothing: the caller does
+
+    def reply(self, target, headers, form=None):
+        self.calls.append(target.split("?")[0].rsplit("/", 1)[1])
+        self.assertEqual(headers, {"Authorization": "Bearer " + KEY})
+        if form is not None:
+            status, data = self.created
+        elif "/mylist?" in target:
+            status, data = 200, self.rows
+        else:
+            status, data = 200, self.item
+        return status, "", json.dumps(dict(success=status == 200, data=data)).encode()
+
+    def digest(self, name):
+        return hashlib.sha256(name.rsplit("/", 1)[-1].encode()).hexdigest()
+
+    def refused(self, code, kind=None, **arguments):
+        from media_inbox.addon import Unresolved
+        with self.assertRaises(kind or Unresolved) as caught:
+            self.worker.locate(**arguments)
+        self.assertEqual(caught.exception.args, (code,))
+        for secret in ("canary", KEY, INFOHASH):
+            self.assertNotIn(secret, repr(caught.exception))
+
+    def test_a_link_that_holds_the_hash_is_matched_without_any_request_to_its_host(self):
+        link = (f"https://comet.example.org/settings-canary/playback/{INFOHASH.upper()}/0/8/n/n"
+                "?torrent_name=Show.S01E03.1080p.WEB-canary.mkv&name=Show")
+        self.assertEqual(self.worker.locate(link), (7, 5))
+        self.send.assert_not_called()
+        self.assertEqual(self.calls, ["mylist"])
+        self.api.assert_called_once_with("/v1/api/torrents/mylist?limit=50", {"Authorization": "Bearer " + KEY})
+
+    def test_a_link_that_names_no_torrent_is_asked_once_and_its_redirect_is_not_followed(self):
+        self.assertEqual(self.worker.locate(PASTED), (7, 5))  # season 1, episode 3 of the redirect
+        (method, source, headers), = (call.args for call in self.send.call_args_list)
+        self.assertEqual((method, source.destination.url, headers), ("GET", PASTED, {}))
+        self.assertEqual(self.calls, ["mylist"])
+
+    def test_the_hash_of_a_listed_item_is_compared_in_lower_case(self):
+        self.pack["hash"] = INFOHASH.upper()
+        self.assertEqual(self.worker.locate(hint=Hint(INFOHASH, None, (1, 2))), (7, 4))
+
+    def test_the_file_is_the_named_one_then_the_episode_then_the_only_video(self):
+        other = self.digest("Pack/Show.S01E02.1080p.WEB-canary.mkv")
+        for hint, expected in (
+                (Hint(INFOHASH, self.digest(EPISODE3), None), 5),
+                (Hint(INFOHASH, other, (1, 3)), 4),               # the name decides before the episode
+                (Hint(INFOHASH, "f" * 64, (1, 3)), 5),            # a name that matches nothing: the episode
+                (Hint(INFOHASH, None, (1, 3)), 5),
+                (Hint(INFOHASH, None, (1, 9)), None),             # no such episode: the owner picks
+                (Hint(INFOHASH, None, (2, 3)), None),
+                (Hint(INFOHASH, None, None), None)):              # two videos and nothing to tell them apart
+            with self.subTest(hint=hint.episode, name=bool(hint.name)):
+                self.assertEqual(self.worker.locate(hint=hint), (7, expected))
+        self.pack["files"] = self.pack["files"][1:]
+        self.now += CATALOGUE_FOR
+        self.assertEqual(self.worker.locate(hint=Hint(INFOHASH)), (7, 5))  # the only video of the item
+        self.send.assert_not_called()
+
+    def test_a_choice_must_be_of_one_file(self):
+        self.pack["files"].append({"id": 8, "name": "Other/Show.S01E03.1080p.WEB-canary.mkv", "size": 31})
+        self.pack["files"].append({"id": 9, "name": "Pack/Show.S01E03E04.mkv", "size": 31})
+        for hint in (Hint(INFOHASH, self.digest(EPISODE3), None), Hint(INFOHASH, None, (1, 3)),
+                     Hint(INFOHASH, None, (1, 4))):
+            self.assertEqual(self.worker.locate(hint=hint), (7, None))
+
+    def test_an_item_that_is_not_ready_is_queued_without_a_file(self):
+        self.rows[0] = dict(id=7, hash=INFOHASH, download_finished=False, files=None)
+        self.assertEqual(self.worker.locate(hint=Hint(INFOHASH, None, (1, 3))), (7, None))
+        self.assertEqual(self.calls, ["mylist"])
+
+    def test_a_listed_item_without_a_well_formed_hash_is_not_found_by_one(self):
+        self.created = 404, None
+        for value in (None, 7, INFOHASH[:39], INFOHASH + "0", "z" * 40):
+            self.pack["hash"] = value
+            self.now += CATALOGUE_FOR
+            self.refused("not-cached", hint=Hint(INFOHASH))
+
+    def test_the_first_listed_item_keeps_a_hash_that_two_share(self):
+        self.rows.append(dict(self.pack, id=8))
+        self.assertEqual(self.worker.locate(hint=Hint(INFOHASH, None, (1, 3))), (7, 5))
+
+    def test_a_torrent_that_is_not_listed_is_added_only_if_the_provider_holds_it(self):
+        self.rows, self.created = [], (200, {"hash": INFOHASH, "torrent_id": 9, "auth_id": "auth-canary"})
+        self.item = dict(self.pack, id=9)
+        self.assertEqual(self.worker.locate(PASTED), (9, 5))
+        self.assertEqual(self.calls, ["mylist", "createtorrent", "myitem"])
+        create = self.api.call_args_list[1]
+        self.assertEqual(create.args, ("/v1/api/torrents/createtorrent", {"Authorization": "Bearer " + KEY},
+                                       {"magnet": "magnet:?xt=urn:btih:" + INFOHASH, "add_only_if_cached": "true"}))
+        self.assertEqual(self.api.call_args_list[2].args[0], "/v1/api/torrents/myitem?id=9")
+        # The kept listing is dropped, so the next comparison page shows the new item.
+        self.rows = [self.item]
+        self.assertEqual({row["item"] for row in self.worker.catalogue()["files"]}, {9})
+        self.assertEqual(self.calls[3:], ["mylist"])
+
+    def test_an_added_item_that_is_not_ready_is_queued_without_a_file(self):
+        self.rows, self.created = [], (200, {"torrent_id": 9})
+        self.item = dict(id=9, download_finished=False, files=None)
+        self.assertEqual(self.worker.locate(hint=Hint(INFOHASH, None, (1, 3))), (9, None))
+
+    def test_what_the_provider_does_not_hold_is_not_added(self):
+        self.rows, self.created = [], (404, None)
+        self.refused("not-cached", hint=Hint(INFOHASH))
+        self.assertEqual(self.calls, ["mylist", "createtorrent"])
+
+    def test_a_reply_to_the_add_that_names_no_item_is_refused(self):
+        self.rows = []
+        for data in (None, [], {}, {"torrent_id": "9"}, {"torrent_id": True}, {"torrent_id": 0},
+                     {"torrent_id": -1}, {"torrent_id": 2**53}, {"queued_id": 3, "hash": INFOHASH}):
+            self.created = 200, data
+            self.refused("invalid-response", Rejected, hint=Hint(INFOHASH))
+        self.created = 403, None
+        self.refused("provider-denied", Rejected, hint=Hint(INFOHASH))
+        self.assertNotIn("myitem", self.calls)
+
+    def test_a_link_whose_host_does_not_answer_with_a_torrent_is_refused(self):
+        for where in ("https://files.example.org/dld/abc?token=token-canary", "",
+                      f"https://comet.example.org/x/{INFOHASH}/y/{'f' * 40}"):
+            self.where = where
+            self.refused("link-unreadable", link=PASTED)
+        self.send.side_effect = lambda *_: Probe(200, {})
+        self.refused("link-unreadable", link=PASTED)
+        self.send.side_effect = Rejected("invalid-response")
+        self.refused("link-unreadable", link=PASTED)
+        for fault in (OSError("down canary"), TimeoutError(), http.client.BadStatusLine("canary"),
+                      __import__("ssl").SSLCertVerificationError("canary")):
+            self.send.side_effect = fault
+            self.refused("link-unreachable", link=PASTED)
+        self.assertEqual(self.calls, [])  # the provider is not asked about a link that names nothing
+
+    def test_a_link_that_is_not_an_https_playback_link_is_never_requested(self):
+        for link in ("https://aio.example.org/stream/opaque-canary", "http://aio.example.org/playback/opaque-canary",
+                     "https://web.stremio.com/#/player/opaque-canary", "not a link canary"):
+            self.refused("link-unreadable", link=link)
+        self.send.assert_not_called()
+
+    def test_a_private_host_is_refused_before_any_request(self):
+        self.worker.dns = lambda *_: ["10.0.0.5"]
+        self.refused("address", security.DestinationError, link=PASTED)
+        self.send.assert_not_called()
+
+    def test_a_closed_gate_holds_before_any_request(self):
+        self.driver.gate = lambda *_: False
+        for arguments in (dict(link=PASTED), dict(hint=Hint(INFOHASH))):
+            with self.assertRaises(Held):
+                self.worker.locate(**arguments)
+        self.assertEqual((self.send.call_count, self.calls), (0, []))
+        # The gate is asked again when the link's host is looked up: one that closed meanwhile holds.
+        answers = iter([True, False])
+        self.driver.gate = lambda *_: next(answers)
+        with self.assertRaises(Held):
+            self.worker.locate(PASTED)
+        self.assertEqual((self.send.call_count, self.calls, list(answers)), (0, [], []))
+        # A provider that asked the inbox to wait is not asked again before that time.
+        self.driver.gate = lambda *_: True
+        with self.q._write() as db:
+            db.execute("INSERT OR REPLACE INTO settings VALUES('torbox.retry',?)", (self.now + 60,))
+        with self.assertRaises(Held):
+            self.worker.locate(PASTED)
+        self.assertEqual((self.send.call_count, self.calls), (0, []))
+
+    def test_requests_for_pasted_links_share_one_hourly_budget(self):
+        self.worker.settings = replace(self.worker.settings, submissions_per_hour=3)
+        self.rows, self.created = [], (404, None)
+        self.refused("not-cached", link=PASTED)                    # two requests: the host and the add
+        self.refused("not-cached", hint=Hint(INFOHASH))            # one: the add
+        self.refused("rate-limit", Capacity, link=PASTED)          # none left, and nothing is sent
+        self.refused("rate-limit", Capacity, hint=Hint(INFOHASH))
+        self.assertEqual((self.send.call_count, self.calls.count("createtorrent")), (1, 2))
+        self.rows = [self.pack]
+        self.now += CATALOGUE_FOR
+        self.assertEqual(self.worker.locate(hint=Hint(INFOHASH, None, (1, 3))), (7, 5))  # a listed item costs none
+        self.now += 3600
+        self.assertEqual(self.worker.locate(PASTED), (7, 5))
+
+    def test_a_disabled_provider_holds(self):
+        self.worker.settings = replace(self.worker.settings, torbox_auth="disabled")
+        with self.assertRaises(Held):
+            self.worker.locate(PASTED)
+        self.assertEqual((self.send.call_count, self.calls), (0, []))

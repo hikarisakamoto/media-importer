@@ -19,8 +19,11 @@ through a guarded download engine, checks them, and places them in a media libra
 ## What it does not do
 
 It does not search, scrape, crawl or index anything. It fetches only what a signed-in person submitted.
-It does not create items at the provider, does not read stream-addon or playlist links on the server,
-and does not transcode or serve media.
+It reads a stream add-on's playback link for one thing only, the torrent it plays: at most one request
+to the link's own host, whose answer is read and never followed, and the link is neither stored nor
+logged. It adds nothing to the provider account that the provider does not already hold: the torrent of
+such a link is added only when the provider has it cached. It reads no playlists, and does not transcode
+or serve media.
 
 ## Status
 
@@ -141,7 +144,7 @@ The project's own code: see [LICENSE](LICENSE). The engine image is a modified b
 
 This project names some third-party software and services only to describe what it works with: aria2
 (the download engine), TorBox (a cloud download provider whose API the inbox can use with your own
-account), Stremio addons (whose stream links the clients can read locally), and media servers such as
+account), Stremio addons (whose playback links the clients and the inbox can read down to the torrent they play), and media servers such as
 Jellyfin (which can read the library folder). It is not affiliated with, endorsed by or supported by any
 of them.
 

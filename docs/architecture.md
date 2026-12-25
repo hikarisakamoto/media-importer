@@ -172,7 +172,8 @@ reservation cover that gap: with `expected-size` set, the patched engine follows
 a length or ETag other than the one probed.
 
 **The provider, through the relay.** Enabled with `TORBOX_AUTH=query`. The inbox reads the item through
-the provider's API (a fixed host, three fixed paths, numeric item and file numbers), asks for a download
+the provider's API (a fixed host and four fixed paths: three reads with numeric item and file numbers, and
+the one write described under "A pasted add-on link" below), asks for a download
 link for one file, and probes it like a direct link (redirects are refused here). The provider's signed link never
 reaches the engine. Instead the inbox issues a grant: a random path on its relay, which listens on
 `RELAY_BIND`, port 6801, and answers only `RELAY_PEER`, the engine's address. The engine downloads
@@ -201,6 +202,30 @@ a value: `media-inbox: job <id> provider reply refused (<step>)`, where the step
 description), `link` (the download link), `probe` (the file server's replies), `validator` (no ETag and no
 usable date, or no range support), `content` (a window could not be read as asked) or `grant` (the relay
 refused the link).
+
+**A pasted add-on link.** With the provider enabled, a stream add-on's playback link (a link the direct
+path refuses as `addon`) is read down to the provider item it plays, at submission, by `addon.py` and
+`torbox.TorBox.locate`:
+
+1. The torrent's info hash is the one path segment of 40 hex digits in the link. A link that holds none,
+   and is an https link with a `playback` path segment, is sent one `GET`: the destination is parsed and
+   vetted like any other, the connection dials only the vetted addresses, and the answer must be a redirect.
+   Its `Location` is read the same way and **never requested**: that address belongs to the add-on that
+   plays the stream, and a request to it is a request to play.
+2. The hash is looked up among the 50 newest items of the account (the listing `torbox/matches` uses,
+   kept for 30 seconds). A torrent that is not there is added with `POST /v1/api/torrents/createtorrent`,
+   a form of exactly two fields: the magnet of that hash and `add_only_if_cached=true`. The provider adds
+   it only if it already holds the torrent; otherwise the submission is refused as `not-cached`.
+3. The file is, in this order: the one video whose name's SHA-256 equals the name the link carries; the
+   one video whose name holds the link's season and episode; the item's only video. With none of these
+   the job is queued for the item alone and waits in `pending-selection` for the owner.
+
+The job that results is an ordinary provider job: it stores the item and file numbers. The link, the
+redirect and the hash are held in memory for the length of the request and are not stored or logged. All
+callers together get `SUBMISSIONS_PER_HOUR` such requests an hour (to a link's host, or to add a torrent);
+a torrent that is already listed costs none. The clients can do step 1 themselves and send only the hash
+and what the link says about the file (`cli/media`, `mimport`); `tests/vectors/torrent_link_vectors.json`
+holds the cases both readers must decide alike.
 
 Both paths wait for the **egress proof**. The host's egress filter writes one file per fetcher,
 `/run/media-egress/inbox` and `/run/media-egress/aria2`, each holding
@@ -243,9 +268,9 @@ What the database holds, and what it does not:
   exception text is stored or logged.
 - Some columns are never written or read: `jobs.kind`, `jobs.last_error_text`, `jobs.target_path`,
   `files.parsed`, `files.tmdb` and `events.detail`. `jobs.auth_profile` may hold a name in an older
-  database and is no longer read. The tables `provider_creates` and `provider_consent` are unused: the
-  inbox never creates or looks up items at the provider. All of these stay, so that the schema does not
-  change.
+  database and is no longer read. The tables `provider_creates` and `provider_consent` are unused: an
+  item the inbox adds at the provider is recorded nowhere but in the job that asked for it. All of these
+  stay, so that the schema does not change.
 
 Kept in memory only, and lost on restart by design: relay grants, the short-lived confirmation tokens for
 removing files, and the key that signs those tokens.

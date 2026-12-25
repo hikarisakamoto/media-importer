@@ -13,6 +13,7 @@ Where to start reading:
 | `listener.py`, `server.py`, `auth.py` | The HTTP listener, the routes, sign-in and permissions. |
 | `security.py` | Destination parsing, vetting and pinned connections. |
 | `direct.py`, `torbox.py`, `torbox_http.py`, `relay.py` | The two fetch paths. |
+| `addon.py` | Reads which torrent a pasted add-on playback link plays. |
 | `aria2.py`, `rpc.py`, `limits.py` | Dispatch to the engine and its JSON-RPC client. |
 | `egress.py` | The egress proof check. |
 | `organise.py`, `inventory.py`, `validation.py`, `naming.py` | Checking finished downloads and proposing names. |
