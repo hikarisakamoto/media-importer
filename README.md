@@ -27,8 +27,9 @@ or serve media.
 
 ## Status
 
-Pre-release. This is the first public import of a service that has so far run privately; there are no
-published images or tagged releases yet.
+Version 0.1.0 is the first release: the first public import of a service that ran privately before. Each
+release publishes the two images, the client archive and the files named in
+[docs/releasing.md](docs/releasing.md); [CHANGELOG.md](CHANGELOG.md) lists what changed.
 
 **Outbound fetching needs an egress proof that this repository cannot produce yet.** Both services fetch
 nothing until a host component that filters their outbound traffic writes a fresh proof file for each of

@@ -566,6 +566,13 @@ class Contract(Harness):
         self.assertIn(result.code, (2, 3), result.text)
         self.assertEqual(result.sent, [])
 
+    def test_add_refuses_a_stream_link_here_and_names_mimport(self):
+        link = "https://aiostreams.elfhosted.com/playback/private-canary/opaque-chunk?name=Show"
+        result = self.run_client("media-add", "-", stdin=link + "\n", hidden=("private-canary",))
+        self.assertEqual(result.code, 2, result.text)
+        self.assertEqual(result.sent, [])
+        self.assertIn("stream link; use mimport to queue it", result.err)
+
     def test_plain_http_is_refused(self):
         result = self.run_client("media-status", plan=[(200, STATUS)], MEDIA_INBOX_URL="http://inbox.invalid")
         self.assertIn(result.code, (2, 3), result.text)

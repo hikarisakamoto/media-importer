@@ -2,10 +2,11 @@
 
 All notable changes to this project are listed here.
 
-## Unreleased
+## 0.1.0 (2026-12-25)
 
 First public import of the inbox, the engine and the command-line client, which so far ran privately.
-So far the only images are those of release candidates of 0.1.0.
+Five release candidates came before it (`v0.1.0-rc.1` to `v0.1.0-rc.5`); the changes below are measured
+against the private build.
 
 ### Changed
 
@@ -125,6 +126,8 @@ So far the only images are those of release candidates of 0.1.0.
 
 ### Fixed
 
+- `media add` refuses a stream link with a sentence that names `mimport`, which queues such a link since
+  the last candidate. It named only `media add --stream -`, which checks a link locally and sends nothing.
 - Provider downloads work again when the provider's file server sends no ETag. Every such job failed with
   `invalid-response`, because a strong ETag was the only validator the inbox accepted. One well-formed
   `Last-Modified` date that `HEAD` and `GET` agree on now stands in for it: the relay requires that date
