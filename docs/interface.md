@@ -22,7 +22,7 @@ When eight requests from the gateway (or two from `127.0.0.1`) are already runni
 - Refused with `400 {"error":"bad-request"}`: a repeated header name, `Transfer-Encoding`,
   `Content-Encoding`, a `Content-Length` that is not plain decimal, a body that is not
   `application/json` (except `POST /share`), an `Authorization` header that is not `Bearer <token>`, more
-  than one `__Host-inbox` cookie. JSON bodies must be one object with no repeated key and at most 64 KiB
+  than one `__Host-inbox` cookie or more than one `__Host-inbox-request` cookie. JSON bodies must be one object with no repeated key and at most 64 KiB
   (`413` above that).
 - A method the server does not implement (for example `HEAD`) gets `501 {"error":"bad-request"}`.
 - `Forwarded` and `X-Forwarded-*` headers are accepted only from the gateway.
@@ -42,6 +42,12 @@ There is one **owner** and any number of **devices**.
   all of that, and also fix and release reviewed jobs, change limits, hold imports, manage devices, use the
   removal routes (forgetting an imported job among them) and the provider routes.
 - Sessions last 30 days from sign-in. A `401` reply to a request that sent a cookie also clears the cookie.
+- Where `DEVICE_APPROVAL` is `cookie` or `header`, a **device allowed without a token** is a device like
+  any other, with the same rights. The caller of a request is decided in this order: a bearer token; a
+  session cookie; with `header`, the device the proxy's `X-Device-Id` header names. A session comes before
+  the device id so that the owner can sign in on a trusted device. A request that changes something needs
+  the `Origin` header whenever it carries no bearer token, however its caller was recognised. See
+  [First items](#first-items-of-unknown-devices).
 
 In the examples, `$TOKEN` holds a device token and `cookies.txt` holds an owner session made with
 `POST /api/v1/login`. Keep tokens out of shell history; the client in `cli/` does this for you.
@@ -63,6 +69,8 @@ Routes under `/api/v1/` other than the account routes answer errors as JSON:
 | 422 | `{"error":"unsupported","reason":"<code>"}` | the input or a value is not accepted; a refused submission names one of the [refusal reasons](#refusal-reasons), anything else says `invalid-input` |
 | 422 | `{"error":"<code>"}` | the provider refused, for example `object-missing` |
 | 429 | `{"error":"rate-limit"}` or `{"error":"queue-full"}` | admission limits |
+| 429 | `{"error":"requests-full"}` | eight first items already wait for the owner, or twenty were stored in the last hour |
+| 403 | `{"error":"not-accepted"}` | the owner denied this device within the last day |
 | 429 | `{"error":"provider-backoff","retry_after":<seconds>}` | the provider asked to wait |
 | 503 | `{"error":"unavailable"}` | a dependency is not ready (egress proof, engine, disk, database) |
 
@@ -182,7 +190,10 @@ curl -s -b cookies.txt -X POST https://media.example.test/api/v1/logout -H 'Orig
 ### `GET /api/v1/session`
 
 Any signed-in caller. Reply `200 {"name":"<device name or owner>"}`. When the provider is enabled the reply
-also has `"match":true`, and for the owner `"catalogue":true`.
+also has `"match":true`, and for the owner `"catalogue":true`. A device allowed without a token gets
+`"approved":true`, and a `Set-Cookie` with a session when it has none (it was recognised by its device id
+or by its request cookie) or when its session is past half its life; the old session then ends. This is
+the only route that accepts the request cookie of an allowed device.
 
 ```sh
 curl -s https://media.example.test/api/v1/session -H "Authorization: Bearer $TOKEN"
@@ -191,6 +202,8 @@ curl -s https://media.example.test/api/v1/session -H "Authorization: Bearer $TOK
 ### `GET /api/v1/devices`
 
 Owner. Reply `200 {"devices":[{"name","created_at","last_used_at","revoked_at"}]}`; times are Unix seconds.
+A device allowed without a token also has `"approved":true`, `"label"` (the name typed with its first
+item, or `""`) and `"family"` (its kind of device and browser, from a fixed list).
 
 ```sh
 curl -s -b cookies.txt https://media.example.test/api/v1/devices
@@ -208,7 +221,8 @@ curl -s -b cookies.txt https://media.example.test/api/v1/devices -H 'Content-Typ
 
 ### `POST /api/v1/devices/<name>/rotate`
 
-Owner, no body. Replaces the device's token and ends its sessions. Reply `200 {"token":"…"}`.
+Owner, no body. Replaces the device's token and ends its sessions. Reply `200 {"token":"…"}`. `409` for
+a device allowed without a token: it has none.
 
 ```sh
 curl -s -b cookies.txt -X POST https://media.example.test/api/v1/devices/phone/rotate \
@@ -217,12 +231,67 @@ curl -s -b cookies.txt -X POST https://media.example.test/api/v1/devices/phone/r
 
 ### `DELETE /api/v1/devices/<name>`
 
-Owner, no body. Revokes the token and ends its sessions. Reply `204`.
+Owner, no body. Revokes the token and ends its sessions. Reply `204`. A device allowed without a token
+is unknown again afterwards, by its device id and by its cookies.
 
 ```sh
 curl -s -b cookies.txt -X DELETE https://media.example.test/api/v1/devices/phone \
   -H 'Origin: https://media.example.test'
 ```
+
+## First items of unknown devices
+
+These routes exist only where `DEVICE_APPROVAL` is `cookie` or `header`; elsewhere they answer `404`.
+
+### `POST /api/v1/requests`
+
+No sign-in. Needs the `Origin` header; a bearer token is refused (`400`), and a caller the inbox knows
+gets `409` (it uses `POST /api/v1/jobs`). Body `{"url":"…"}` with optional `"category"`, `"title"` (as
+for a job) and `"label"`, a name for the device of at most 40 characters. The link is checked from its
+text alone (`422` with a [refusal reason](#refusal-reasons) that needs no lookup: `characters`, `scheme`,
+`credentials`, `host`, `port`, `addon`, `unsupported-source`, `invalid-input`); it is not resolved, not
+looked up at the provider and not compared with the queue. The item is stored encrypted and bound to the
+caller's device id (with `header`) and to a `__Host-inbox-request` cookie, which the reply sets when the
+caller had none.
+
+Reply `202 {"waiting":true}`, the same whatever the queue holds. A caller whose item already waits gets
+the same reply and nothing more is stored. `429 {"error":"requests-full"}` and
+`403 {"error":"not-accepted"}` as in [Errors](#errors).
+
+```sh
+curl -s https://media.example.test/api/v1/requests -H 'Content-Type: application/json' \
+  -H 'Origin: https://media.example.test' -c request.txt \
+  -d '{"url":"https://example.org/video.mkv","label":"Kitchen tablet"}'
+```
+
+### `GET /api/v1/request`
+
+No sign-in. Reply `200 {"state":"waiting"}` while the caller's item waits, `{"state":"denied"}` for a day
+after the owner denied it, else `{"state":"none"}`: also once the item was allowed (the caller is then
+signed in by `GET /api/v1/session`) and once it expired after 24 hours. Nothing else is told: no job, no
+count, no reason.
+
+### `GET /api/v1/requests`
+
+Owner. Reply `200 {"requests":[{"id","at","label","family","category","title","network"}],"limit":8}`,
+oldest first. `title` is what was typed, in the title alphabet, or `null`; `family` is the kind of device
+and browser from a fixed list, never the `User-Agent` text; `network` says whether the device will be
+known by a device id (`true`) or by its cookie alone. The link is never shown.
+
+### `POST /api/v1/requests/<id>/allow`
+
+Owner, no body. Queues the held item by the same path as `POST /api/v1/jobs`, with the new device as its
+submitter, then trusts the device and drops the item. Reply `200 {"device":"<name>","job":"<job id>"}`.
+When the item is refused for a reason that stands, the device is trusted all the same and the reply is
+`200 {"device":"<name>","refused":"<code>"}`, with `"duplicate_of"` beside the code `duplicate`. When it
+is refused for a reason that may pass (`422` with `dns` or `link-unreachable`, `429 provider-backoff`,
+`503`), nothing changes and the item can be allowed again. `404` when the item is gone: allowed, denied
+or expired. A held item never becomes two jobs.
+
+### `POST /api/v1/requests/<id>/deny`
+
+Owner, no body. Drops the item and refuses its device, by its device id and by its cookie, for a day.
+Reply `204`.
 
 ## Jobs
 
@@ -326,7 +395,8 @@ curl -s -X POST https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ
 
 Any signed-in caller. Reply `200 {"counts":{"<state>":<n>},"imports":{…},"limits":{…},"storage":{…},
 "max_queue":<n>,"submissions_per_hour":<n>}`. `imports` is the import hold described under
-`/api/v1/imports/pause`.
+`/api/v1/imports/pause`. Where `DEVICE_APPROVAL` is not `off`, the owner's reply also has `"requests":<n>`,
+the number of first items that wait; a device's reply never has the key.
 
 `storage` is the space of the downloads filesystem (`/data/downloads`), the one the page shows above the
 queue: `{"available_bytes":<n>,"total_bytes":<n>}`, whole bytes with `0 ≤ available_bytes ≤ total_bytes`.

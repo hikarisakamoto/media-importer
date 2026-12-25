@@ -109,6 +109,8 @@ The inbox Dockerfile pins its Python base image by digest and takes `VERSION`, `
   routes; every other peer is closed before a byte is read.
 - **Owner and devices.** The owner signs in with a password; devices use revocable tokens. Cookie sessions
   must send the exact public origin on every change. Tokens and sessions are stored as digests only.
+  Optionally (`DEVICE_APPROVAL`) a device needs no token: its first link is held until the owner allows
+  it once, and the device is known from then on, with a device's rights and never the owner's.
 - **Destination vetting.** Every link and every redirect is parsed, resolved once and accepted only if all
   its addresses are public; the inbox then dials only those addresses.
 - **The engine's reservation.** The engine gets the exact size and, when known, the ETag, and aborts a

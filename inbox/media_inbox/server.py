@@ -9,6 +9,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qsl
 
+from . import approval
 from .auth import COOKIE, Denied, Request, _cookie
 from .db import Admission, Capacity, Conflict, Duplicate, STATES
 from .direct import Held, Rejected, Retry
@@ -28,6 +29,9 @@ REVIEW = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})/(fix|release|inspect|discar
 JOB = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})(?:/(pause|resume|retry|cancel))?")
 FORGET = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})/forget")
 DEVICE = re.compile(r"/api/v1/devices/([a-z0-9][a-z0-9_-]{0,62})(/rotate)?")
+HELD = re.compile(r"/requests/([0-9a-f]{16})/(allow|deny)")
+# Refusals at the release of a held item that may pass by themselves: the item stays held.
+PASSING = frozenset({"dns", "link-unreachable"})
 ASSETS = {"/": ("index.html", "text/html"), "/inbox.js": ("inbox.js", "text/javascript"),
           "/stream.js": ("stream.js", "text/javascript"),
           "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
@@ -52,15 +56,17 @@ def account(auth, request, method, path, stream, length, *, catalogue=False):
     """Return status, JSON and a separate Set-Cookie value. None delegates to Jobs."""
     if not length and method == "GET":
         if path == "/api/v1/session":
-            name = auth.authorize(request, "status")
+            name, cookie, approved = auth.session(request)
             result = {"name": name}
+            if approved:
+                result["approved"] = True
             if catalogue:
                 result["match"] = True
                 if name == "owner":
                     result["catalogue"] = True
-            return 200, result, None
+            return 200, result, cookie
         if path == "/api/v1/devices":
-            return 200, {"devices": list(map(dict, auth.devices(request)))}, None
+            return 200, {"devices": auth.devices(request)}, None
     if method == "POST":
         if path in {"/api/v1/login", "/api/v1/setup", "/api/v1/devices"}:
             data = _body(stream, length)
@@ -83,6 +89,12 @@ def account(auth, request, method, path, stream, length, *, catalogue=False):
         if not rotate and method == "DELETE":
             auth.revoke(request, name)
             return 204, None, None
+
+
+def _refused(exc):
+    """The refusal for an error of the parser or the input store: its bare code, else invalid-input."""
+    coded = isinstance(exc, (DestinationError, Unresolved)) or type(exc) is ValueError
+    return Refused(exc.args[0] if coded and len(exc.args) == 1 else "invalid-input")
 
 
 def _unique(pairs):
@@ -150,7 +162,9 @@ def _titles(db, rows):
 
 class Jobs:
     def __init__(self, auth, inputs, providers, settings, *, resolve=system_resolve, cleanup=None,
-                 driver=None, limits=None, health=None, torbox=None, organiser=None, storage=None):
+                 driver=None, limits=None, health=None, torbox=None, organiser=None, storage=None,
+                 approval=None):
+        self.approval = approval
         self.organiser = organiser
         self.storage = storage
         self.torbox = torbox
@@ -162,7 +176,9 @@ class Jobs:
         self.driver, self.limits = driver, limits
 
     def handle(self, request, method, target, stream=None, length=0):
-        """Adapter supplies a verified Request and single decimal Content-Length."""
+        """Adapter supplies a verified Request and single decimal Content-Length.
+
+        The reply is (status, JSON); the route that holds a first item adds the cookie to set."""
         try:
             return self._route(request, method, target, stream, length)
         except Denied as exc:
@@ -199,6 +215,8 @@ class Jobs:
         if not path.startswith("/api/v1/"):
             raise KeyError
         path = path[7:]
+        if self.approval and not query and (path in ("/request", "/requests") or HELD.fullmatch(path)):
+            return self._requests(request, method, path, stream, length)
         if self.limits and method == "PUT" and path == "/settings/limits" and not query:
             self.auth.authorize(request, "write-limits")
             data = _body(stream, length)
@@ -280,10 +298,12 @@ class Jobs:
         if query and not keep:
             raise Denied(400)
         if method == "GET" and path == "/status":
-            self.auth.authorize(request, "status")
+            name = self.auth.authorize(request, "status")
             with self.queue._connection() as db:
                 counts = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
-            return 200, {"counts": counts, "imports": self.queue.maintenance(),
+            # The owner alone learns that first items wait.
+            waiting = {"requests": self.approval.count()} if self.approval and name == "owner" else {}
+            return 200, {**waiting, "counts": counts, "imports": self.queue.maintenance(),
                          "limits": self.limits.get() if self.limits else None,
                          # Bytes only, or null: never a path or an error (Storage.capacity).
                          "storage": self.storage.capacity() if self.storage else None,
@@ -331,6 +351,98 @@ class Jobs:
             titles = _titles(db, rows) if owner else None
             return 200, {"jobs": [_shown(row, titles) for row in rows]}
 
+    def _requests(self, request, method, path, stream, length):
+        """First items of devices the inbox does not know, and the owner's word on them."""
+        if path == "/request" and method == "GET" and not length:
+            self.auth.check(request, write=False)
+            return 200, {"state": self.approval.state(request)}
+        if path == "/requests" and method == "GET" and not length:
+            # Same-origin GET normally has no Origin header.
+            if self.auth.authorize(request, "status") != "owner":
+                raise Denied(403)
+            items = self.approval.pending()
+            for item in items:
+                item["title"] = _label(item["title"])  # what was typed, in the title alphabet
+            return 200, {"requests": items, "limit": approval.WAITING}
+        if path == "/requests" and method == "POST":
+            self.auth.check(request)
+            if request.bearer is not None:
+                raise Denied(400)
+            try:
+                self.auth.authorize(request, "status")
+            except Denied:
+                pass
+            else:
+                raise Conflict  # a caller the inbox knows uses the ordinary route
+            data = _body(stream, length)
+            label = data.pop("label", "")
+            if not isinstance(label, str) or len(label) > 40 or not label.isprintable() or "://" in label:
+                raise ValueError
+            try:
+                held = self._form(data)
+            except Refused:
+                raise
+            except ValueError as exc:
+                raise _refused(exc) from None
+            try:
+                cookie = self.approval.ask(request, held, (_label(label) or "")[:40], request.family)
+            except approval.Blocked:
+                return 403, {"error": "not-accepted"}, None
+            except approval.Full:
+                return 429, {"error": "requests-full"}, None
+            # The same reply whatever the queue holds: nothing was compared with it.
+            return 202, {"waiting": True}, cookie
+        match = HELD.fullmatch(path)
+        if match and method == "POST" and not length:
+            self.auth.authorize(request, "devices")
+            if match[2] == "deny":
+                self.approval.deny(match[1])
+                return 204, None
+            return 200, self._release(match[1])
+        raise KeyError
+
+    def _form(self, data):
+        """A first item as it is held: the checks of a submission that need its text alone.
+        Nothing is resolved, looked up at the provider or compared with the queue."""
+        category, title = self._hints(data)
+        url = data.get("url")
+        if set(data) != {"url"} or not isinstance(url, str):
+            raise ValueError
+        if not torbox_ref(url):
+            try:
+                parse(url, self.inputs.policy)
+            except DestinationError as refusal:
+                # A stream add-on's playback link is read at release, where the provider is asked.
+                if refusal.args != ("addon",) or self.torbox is None:
+                    raise
+            else:
+                self.inputs.check(url)
+        return {"url": url, "category": category, "title": title}
+
+    def _release(self, request_id):
+        """The owner allowed a held item: queue it by the ordinary path, then trust its device.
+
+        A refusal that stands (a duplicate, a full queue, a link the inbox does not take) still
+        trusts the device, and the owner is told why nothing was queued. One that may pass (the
+        name does not resolve now, the provider asks to wait) changes nothing, and the owner can
+        allow it again. The device is trusted and the item dropped in one transaction after the
+        job exists, so a repeated Allow finds no item; if that transaction is lost, the next Allow
+        meets the job as a duplicate, so one held item never becomes two jobs."""
+        name, data = self.approval.held(request_id)
+        try:
+            outcome = {"job": self._submit(name, dict(data))[1]["id"]}
+        except Duplicate as exc:
+            outcome = {"refused": "duplicate", "duplicate_of": exc.job_id}
+        except Capacity as exc:
+            outcome = {"refused": str(exc)}
+        except Rejected as exc:
+            outcome = {"refused": exc.args[0]}
+        except Refused as exc:
+            if exc.args[0] in PASSING:
+                raise
+            outcome = {"refused": exc.args[0]}
+        return {"device": self.approval.trust(request_id), **outcome}
+
     def _submit(self, name, data, *, canary=False):
         try:
             return self._admit(name, data, canary)
@@ -341,16 +453,21 @@ class Jobs:
         except ValueError as exc:
             # Only a bare code from the parser or the input store is passed on; anything else is
             # invalid-input.
-            coded = isinstance(exc, (DestinationError, Unresolved)) or type(exc) is ValueError
-            raise Refused(exc.args[0] if coded and len(exc.args) == 1 else "invalid-input") from None
+            raise _refused(exc) from None
 
-    def _admit(self, name, data, canary):
+    @staticmethod
+    def _hints(data):
+        """Take the category and the typed title out of a submission."""
         category = data.pop("category", "auto")
         title = data.pop("title", "")
         if (not isinstance(category, str) or category not in CATEGORIES
                 or not isinstance(title, str) or len(title) > 200 or not title.isprintable()
                 or "://" in title):
             raise ValueError
+        return category, title
+
+    def _admit(self, name, data, canary):
+        category, title = self._hints(data)
         admission = Admission(self.settings.max_queue, self.settings.submissions_per_hour,
                               category, title or None, canary)
         if set(data) == {"url"} and isinstance(data["url"], str):
@@ -457,14 +574,18 @@ class JobHandler(BaseHTTPRequestHandler):
             if scheme.lower() != "bearer" or not token:
                 raise ValueError
         raw = headers.get("Cookie", "")
-        if sum(part.partition("=")[0].strip() == COOKIE for part in raw.split(";")) > 1:
-            raise ValueError
+        for name in (COOKIE, approval.COOKIE):
+            if sum(part.partition("=")[0].strip() == name for part in raw.split(";")) > 1:
+                raise ValueError
         cookies = SimpleCookie(raw)
         cookie = cookies[COOKIE].value if COOKIE in cookies else None
         forwarded = any(n == "forwarded" or n.startswith("x-forwarded-") for n in names)
         request = Request(headers.get("Origin"), token, cookie, forwarded,
                           self.client_address[0] in self.server.trusted_peers,
-                          self.client_address[0] in getattr(self.server, "setup_peers", ()))
+                          self.client_address[0] in getattr(self.server, "setup_peers", ()),
+                          device=headers.get("X-Device-Id"),
+                          claim=cookies[approval.COOKIE].value if approval.COOKIE in cookies else None,
+                          family=approval.family(headers.get("User-Agent")))
         return request, int(length)
 
     def do_GET(self):

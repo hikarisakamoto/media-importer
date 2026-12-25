@@ -92,6 +92,8 @@ const REFUSALS = {
   "credentials": "Links with a user name or password are not accepted.",
   "addon": "This is a streaming add-on or playback link, not a file. In Stremio, use Copy video download link.",
   "provider-disabled": "TorBox items are not accepted on this inbox. Use a direct file link.",
+  "requests-full": "Too many devices are waiting for the owner. Try again later.",
+  "not-accepted": "The owner did not accept this device. Try again tomorrow.",
   "link-unreadable": "The inbox could not read which torrent this link plays. Copy the link again in Stremio, or enter the TorBox IDs.",
   "link-unreachable": "The link's add-on did not answer. Try again in a moment.",
   "not-cached": "This torrent is not in your TorBox list and TorBox does not have it ready, so nothing was added. Add it in TorBox first.",
@@ -155,6 +157,10 @@ const entry = (table, code) => typeof code === "string" && Object.prototype.hasO
 const stateLabel = state => (entry(STATES, state) || [state])[0];
 const $ = id => document.getElementById(id);
 let owner = false, generation = 0, tab = "queue", paused = false;
+// The person chose the sign-in form over the first-item form; it lasts for the visit.
+let signIn = false;
+// The first-item form or its waiting sentence is what an unknown device sees, in place of the sign-in form.
+let asking = false;
 const tell = message => { $("notice").textContent = message; };
 function node(parent, tag, text = "") {
   const child = document.createElement(tag);
@@ -194,10 +200,45 @@ function reset() {
   owner = false;
   closeDetail();
   document.querySelectorAll("form").forEach(f => f.reset());
-  for (const id of ["jobs", "devices", "alert", "account", "current", "space"]) $(id).replaceChildren();
-  $("logout").hidden = $("home").hidden = $("owner").hidden = true;
-  $("login").hidden = false;
+  for (const id of ["jobs", "devices", "requests", "alert", "account", "current", "space"]) $(id).replaceChildren();
+  $("logout").hidden = $("home").hidden = $("owner").hidden = $("ownerin").hidden = true;
+  $("door").hidden = !asking;
+  $("login").hidden = asking;
+  badge(null);
   source();
+}
+// How many first items wait for the owner, on the Settings tab. The server tells the owner alone.
+function badge(status) {
+  const waiting = status && Number.isSafeInteger(status.requests) ? status.requests : 0;
+  document.querySelector("[data-tab=settings]").textContent = waiting ? `Settings (${waiting})` : "Settings";
+}
+// A device the inbox does not know. Where the inbox holds first items for the owner, the device sends
+// one link without signing in and waits; elsewhere (the route answers 404) the sign-in form is all there is.
+async function door() {
+  let state = "off";
+  try { ({state} = await api("request")); }
+  catch (error) { if (error.name === "AbortError") throw error; }
+  asking = ["none", "waiting", "denied"].includes(state) && !signIn;
+  $("door").hidden = !asking;
+  $("login").hidden = asking;
+  if (!asking) return;
+  $("ask").hidden = state !== "none";
+  $("waiting").hidden = state === "none";
+  $("waiting").textContent = state === "waiting" ?
+    "Waiting for the owner to allow this device. This page continues by itself." :
+    "The owner did not accept this device. Ask them, then try again tomorrow.";
+  if (shared && state === "none") {
+    $("first").value = shared;
+    shared = "";
+  }
+}
+// Sign-in state first: a session, a device the owner allowed, or neither.
+async function begin() {
+  try { await start(); }
+  catch (error) {
+    if (!(error instanceof Failure) || error.status !== 401) throw error;
+    await door();
+  }
 }
 // The server says nothing about setup before it is tried. Once an owner exists (a setup succeeded, was
 // refused, or someone signed in) the choice can only fail, so it goes for the rest of the visit.
@@ -473,13 +514,47 @@ let spaceRevision = 0;
 async function space() {
   const request = ++spaceRevision, stamp = generation;
   let storage = null;
-  try { ({storage} = await api("status")); } catch {}
+  let status = null;
+  try { status = await api("status"); storage = status.storage; } catch {}
   // Not after a sign-out or a newer request: a 401 has already cleared the page.
-  if (request === spaceRevision && stamp === generation) $("space").textContent = spaceText(storage);
+  if (request === spaceRevision && stamp === generation) {
+    $("space").textContent = spaceText(storage);
+    if (status) badge(status);
+  }
+}
+// First items of devices the inbox does not know yet. Allow queues the item and trusts the device.
+async function requests() {
+  const {requests} = await api("requests");
+  const box = $("requests");
+  box.replaceChildren();
+  if (requests.length) node(box, "h2", "Devices waiting for you");
+  for (const item of requests) {
+    const card = node(box, "article");
+    node(card, "h3", item.label || "Unnamed device");
+    node(card, "p", [item.family, item.category, new Date(item.at * 1000).toLocaleString()].filter(Boolean).join(" · "));
+    if (typeof item.title === "string" && item.title) node(card, "p", item.title);
+    node(card, "small", item.network ? "Known afterwards by its network address, and by a cookie in this browser."
+      : "Known afterwards by a cookie in this browser only.");
+    button(card, "Allow", async () => {
+      const result = await api(`requests/${item.id}/allow`, null);
+      await settings();
+      const why = result.refused === "duplicate" ? "It is already in the queue or the library." :
+        entry(REFUSALS, result.refused) || entry(REASONS, result.refused) || "";
+      tell(`Allowed as ${result.device}. ` + (result.job ? "Its download is queued." :
+        `Its download was not queued. ${why} (${result.refused})`));
+    });
+    button(card, "Deny", async () => {
+      if (confirm("Drop this download and refuse this device for a day?")) {
+        await api(`requests/${item.id}/deny`, null);
+        await settings();
+      }
+    }, true);
+  }
 }
 async function settings() {
   const status = await api("status");
   const limits = status.limits;
+  badge(status);
   paused = status.imports.paused;
   $("current").textContent = `Imports ${paused ? "paused" : "enabled"}` +
     (limits ? ` · ${limits.max_concurrent} transfers · ${limits.max_download_mbps || "Unlimited"} Mbps` : "");
@@ -490,6 +565,8 @@ async function settings() {
     $("concurrent").value = limits.max_concurrent;
     $("speed").value = limits.max_download_mbps;
   }
+  // The count is in the status reply only where the inbox holds first items.
+  if (status.requests !== undefined) await requests();
   const {devices} = await api("devices");
   $("devices").replaceChildren();
   for (const device of devices) {
@@ -497,7 +574,9 @@ async function settings() {
     node(box, "h3", device.name);
     if (device.revoked_at != null) { node(box, "p", "Revoked"); continue; }
     const path = "devices/" + encodeURIComponent(device.name);
-    button(box, "Rotate", () => {
+    // A device allowed without a token has none to replace.
+    if (device.approved) node(box, "p", [device.label, device.family, "allowed without a token"].filter(Boolean).join(" · "));
+    else button(box, "Rotate", () => {
       if (confirm("Invalidate this token and its sessions?")) return issue(path+"/rotate", null);
     });
     button(box, "Revoke", async () => {
@@ -580,9 +659,14 @@ async function start() {
   catalogue = session.catalogue === true;
   matching = session.match === true;
   $("owner").hidden = !owner;
-  $("account").textContent = `Signed in as ${session.name}`;
-  $("login").hidden = true;
-  $("home").hidden = $("logout").hidden = false;
+  $("account").textContent = session.approved === true ? `This device is known as ${session.name}` :
+    `Signed in as ${session.name}`;
+  asking = false;
+  $("login").hidden = $("door").hidden = true;
+  $("home").hidden = false;
+  // A device the owner allowed is known again at once, so it has nothing to sign out of.
+  $("logout").hidden = session.approved === true;
+  $("ownerin").hidden = session.approved !== true;
   await openTab(shared ? "add" : "queue");
   if (shared) {
     $("kind").value = "direct";
@@ -619,7 +703,22 @@ bind($("login"), "submit", async () => {
   closeSetup();
   await start();
 });
-bind($("logout"), "click", async () => { await api("logout", null); reset(); });
+bind($("logout"), "click", async () => { await api("logout", null); reset(); await begin(); });
+// The owner on a device that is known by itself: its session ends, then the password form.
+bind($("ownerin"), "click", async () => {
+  try { await api("logout", null); }
+  catch (error) { if (!(error instanceof Failure) || error.status !== 401) throw error; }
+  signIn = true;
+  asking = false;
+  reset();
+});
+bind($("signin"), "click", async () => { signIn = true; await door(); });
+bind($("ask"), "submit", async () => {
+  const text = $("first").value.trim();
+  $("first").value = "";
+  await api("requests", {url:text, category:$("firstcategory").value, label:$("label").value.trim()});
+  await door();
+});
 bind($("refresh"), "click", refresh);
 bind($("filter"), "change", refresh);
 for (const el of document.querySelectorAll("[data-tab]")) bind(el, "click", () => openTab(el.dataset.tab));
@@ -629,13 +728,22 @@ $("modal").onclose = () => {
   if (!$("modal").open) $("detail").replaceChildren();
 };
 window.addEventListener("pagehide", () => { shared = ""; reset(); });
-window.addEventListener("pageshow", () => start().catch(() => { if ($("login").hidden) tell("Refresh to retry."); }));
+window.addEventListener("pageshow", () => begin().catch(() => {
+  if ($("login").hidden && $("door").hidden) tell("Refresh to retry.");
+}));
 let polling = false;
 setInterval(async () => {
-  if (polling || document.hidden || $("home").hidden) return;
+  if (polling || document.hidden) return;
+  if ($("home").hidden) {
+    // While a first item waits, ask again: the session answers once the owner has allowed the device.
+    if ($("door").hidden || $("waiting").hidden) return;
+    polling = true;
+    try { await begin(); } catch {} finally { polling = false; }
+    return;
+  }
   polling = true;
   try {
-    if (tab === "queue" && !$("modal").open && !looksBusy()) await refresh(); else await api("session");
+    if (tab === "queue" && !$("modal").open && !looksBusy()) await refresh(); else badge(await api("status"));
     await health();
   } catch { tell($("home").hidden ? "Please sign in again." : "Could not refresh."); }
   finally { polling = false; }

@@ -61,6 +61,7 @@ class Settings:
     allow_http: bool
     allowed_ports: frozenset[int]
     import_auto_accept: bool
+    device_approval: str = "off"
     torbox_lifetime: int = 0
     torbox_auth: str = "disabled"
     torbox_splits: int = 1
@@ -101,6 +102,9 @@ class Settings:
         # The provider's relay listens on RELAY_BIND and serves only RELAY_PEER, the engine.
         relay = ((address(env, "RELAY_BIND"), address(env, "RELAY_PEER"))
                  if auth != "disabled" else (None, None))
+        approval = env.get("DEVICE_APPROVAL", "off")
+        if approval not in {"off", "cookie", "header"}:
+            raise ConfigError("DEVICE_APPROVAL")
         rpc_host = env.get("ARIA2_RPC_HOST", rpc.HOST)
         if not rpc.NAME.fullmatch(rpc_host):
             raise ConfigError("ARIA2_RPC_HOST")
@@ -123,6 +127,7 @@ class Settings:
                 for port in env.get("ALLOWED_PORTS", "80,443,8443").split(",")
             ),
             import_auto_accept=flag(env, "IMPORT_AUTO_ACCEPT"),
+            device_approval=approval,
             torbox_lifetime=lifetime, torbox_auth=auth,
             torbox_splits=positive("TORBOX_SPLITS", env.get("TORBOX_SPLITS", "1"), 4),
             relay_bind=relay[0], relay_peer=relay[1],
