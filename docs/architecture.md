@@ -171,14 +171,36 @@ the engine, which fetches it with its own DNS lookup. The host's egress filter a
 reservation cover that gap: with `expected-size` set, the patched engine follows no redirect and aborts on
 a length or ETag other than the one probed.
 
-**The provider, through the relay.** Enabled with `TORBOX_AUTH=query`. The inbox lists the item through
-the provider's API (a fixed host, two fixed paths, numeric item and file numbers), asks for a download
+**The provider, through the relay.** Enabled with `TORBOX_AUTH=query`. The inbox reads the item through
+the provider's API (a fixed host, three fixed paths, numeric item and file numbers), asks for a download
 link for one file, and probes it like a direct link (redirects are refused here). The provider's signed link never
 reaches the engine. Instead the inbox issues a grant: a random path on its relay, which listens on
 `RELAY_BIND`, port 6801, and answers only `RELAY_PEER`, the engine's address. The engine downloads
 `http://<RELAY_BIND>:6801/<random path>`; the relay fetches the provider's link over a pinned
-connection with `If-Match` set to the probed ETag, checks the status, length and ETag of every reply, and
-stops streaming when the grant expires or the egress proof lapses. At most four relay streams run at once.
+connection, checks the status, length and validator of every reply, and stops streaming when the grant
+expires or the egress proof lapses. At most four relay streams run at once.
+
+The probe must find a validator for the file, or nothing is fetched:
+
+- **A strong ETag.** The relay asks with `If-Match`, requires that ETag on every reply and passes it on, and
+  the engine checks it as `expected-etag`.
+- **A `Last-Modified` date**, when the file server sends no ETag: one well-formed date that `HEAD` and
+  `GET` agree on. The relay requires exactly that date on every reply. The engine is given a tag the inbox
+  makes from the length and the date (`"lm-<40 hex digits>"`), which the relay sends as the `ETag` of its
+  own replies, so the engine's check stays in force and the engine options do not change.
+
+A date says when an object last changed, not what it holds. So before a dated download starts, the inbox
+reads the first and the last 64 KiB of the object and compares them with the OpenSubtitles hash the
+provider lists for that file (the length plus two 64-bit sums over those windows). If they differ the job
+goes to `review`, the log says `media-inbox: job <id> needs review (provider content differs)` and
+nothing is downloaded. The comparison is skipped when the provider lists no well-formed hash or the file
+is shorter than 128 KiB, and it says nothing about the bytes between the two windows.
+
+When a reply on this path is refused, the job shows only `invalid-response`. The log names the step, never
+a value: `media-inbox: job <id> provider reply refused (<step>)`, where the step is `item` (the item's
+description), `link` (the download link), `probe` (the file server's replies), `validator` (no ETag and no
+usable date, or no range support), `content` (a window could not be read as asked) or `grant` (the relay
+refused the link).
 
 Both paths wait for the **egress proof**. The host's egress filter writes one file per fetcher,
 `/run/media-egress/inbox` and `/run/media-egress/aria2`, each holding

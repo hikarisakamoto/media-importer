@@ -26,10 +26,11 @@ ORIGIN = ("https", "api.torbox.app", 443)
 PUBLIC = (ipaddress.ip_address("9.9.9.9"), ipaddress.ip_address("2620:fe::9"))
 LIST = "/v1/api/torrents/mylist?"
 CATALOGUE = LIST + "limit=50"
-ITEM = LIST + "id=7"
+ONE = "/v1/api/torrents/myitem?"
+ITEM = ONE + "id=7"
 LINK = "/v1/api/torrents/requestdl?"
 RESOLVE = LINK + "torrent_id=42&file_id=3&token=" + KEY
-PERMITTED = ((CATALOGUE, BEARER), (ITEM, BEARER), (LIST + "id=" + "9" * 19, BEARER), (RESOLVE, {}))
+PERMITTED = ((CATALOGUE, BEARER), (ITEM, BEARER), (ONE + "id=" + "9" * 19, BEARER), (RESOLVE, {}))
 BODY = b'{"success":true,"data":[]}'
 UNSET = object()
 
@@ -190,17 +191,21 @@ class TransportCase(unittest.TestCase):
     def test_other_targets_are_rejected(self):
         listed = ("", "limit=5", "limit=51", "limit=050", "limit=50&offset=50", "limit=50&id=7", "limit=50&limit=50",
                   "limit=50#x", "limit=50 ", "limit=50%20", "LIMIT=50", "limit=50&token=" + KEY,
-                  "id=", "id=abc", "id=-1", "id=1.5", "id=0x7", "id=７", "id=" + "9" * 20, "id=7&id=8",
-                  "id=7&bypass_cache=true", "id=7#x", "id=7 HTTP/1.1", "id=7\r\nX-Injected: 1", "id=7&token=" + KEY)
-        paths = ("", "/", "?limit=50", "/v1/api/torrents/mylist", "/v1/api/torrents/mylist/?id=7",
-                 "//v1/api/torrents/mylist?id=7", "/v1/api/torrents/../torrents/mylist?id=7",
-                 "/v1/api/torrents/%6dylist?id=7", "/V1/API/TORRENTS/MYLIST?id=7", "/v2/api/torrents/mylist?id=7",
-                 "/v1/api/webdl/mylist?id=7", "/v1/api/torrents/torrentinfo?id=7", "/v1/api/user/me?id=7",
+                  "id=7", "id=" + "9" * 19)       # one item is asked for on its own route only
+        single = ("", "limit=50", "id=", "id=abc", "id=-1", "id=1.5", "id=0x7", "id=７", "id=" + "9" * 20,
+                  "id=7&id=8", "id=7&limit=50", "id=7&bypass_cache=true", "id=7#x", "id=7 HTTP/1.1",
+                  "id=7\r\nX-Injected: 1", "id=7&token=" + KEY, "ID=7")
+        paths = ("", "/", "?limit=50", "?id=7", "/v1/api/torrents/mylist", "/v1/api/torrents/myitem",
+                 "/v1/api/torrents/myitem/?id=7", "/v1/api/torrents/mylist/?limit=50",
+                 "//v1/api/torrents/myitem?id=7", "/v1/api/torrents/../torrents/myitem?id=7",
+                 "/v1/api/torrents/%6dyitem?id=7", "/V1/API/TORRENTS/MYITEM?id=7", "/v2/api/torrents/myitem?id=7",
+                 "/v1/api/webdl/myitem?id=7", "/v1/api/webdl/mylist?limit=50", "/v1/api/usenet/myitem?id=7",
+                 "/v1/api/torrents/torrentinfo?id=7", "/v1/api/user/me?id=7",
                  "/v1/api/torrents/createtorrent?id=7", "/v1/api/torrents/controltorrent?id=7",
                  "https://api.torbox.app" + ITEM, "http://api.torbox.app" + ITEM, "//api.torbox.app" + ITEM,
                  "https://files.example.org" + ITEM, "//files.example.org" + ITEM, " " + ITEM, ITEM + "\n",
                  None, 7, ITEM.encode(), [ITEM])
-        for target in (*(LIST + query for query in listed), *paths):
+        for target in (*(LIST + query for query in listed), *(ONE + query for query in single), *paths):
             for headers in (BEARER, {}):
                 with self.subTest(target=str(target).replace(KEY, "<key>"), bearer=bool(headers)):
                     self.refused(target, dict(headers))

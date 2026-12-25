@@ -1,11 +1,15 @@
+import contextlib
 import hashlib
+import http.client
+import io
 import ipaddress
 import json
+import struct
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import quote
 
 from media_inbox import security
@@ -13,9 +17,9 @@ from media_inbox.aria2 import Driver
 from media_inbox.db import Conflict, Duplicate, Queue
 from media_inbox.direct import Held, Probe, Rejected, Retry
 from media_inbox.inputs import Inputs
-from media_inbox.relay import Relay
+from media_inbox.relay import Relay, surrogate
 from media_inbox.settings import ConfigError, Settings
-from media_inbox.torbox import CATALOGUE_FOR, TorBox
+from media_inbox.torbox import CATALOGUE_FOR, WINDOW, TorBox, window
 
 
 KEY = "synthetic-account+canary"
@@ -26,6 +30,15 @@ ENV = dict(PUBLIC_ORIGIN="https://inbox.example.org", LIBRARY_ID="1" * 32,
 # The private URL the relay grants for one transfer; the engine gets only this.
 LOCAL = security.Vetted(security.Destination("http", "127.0.0.1", 6801, "/grant-fixture"),
                         (ipaddress.ip_address("127.0.0.1"),))
+DATE = "Tue, 03 Mar 2026 09:15:42 GMT"   # the Last-Modified date of a file server that sends no ETag
+BIG = 3 * WINDOW + 5                     # a file long enough for both windows of its OpenSubtitles hash
+BYTES = hashlib.shake_256(b"torbox fixture").digest(BIG)
+
+
+def oshash(data):
+    """The OpenSubtitles hash: the length plus the 64-bit sums of the first and the last 64 KiB."""
+    total = len(data) + sum(struct.unpack("<8192Q", data[:WINDOW])) + sum(struct.unpack("<8192Q", data[-WINDOW:]))
+    return f"{total & 0xFFFFFFFFFFFFFFFF:016x}"
 
 
 class Fixture(unittest.TestCase):
@@ -49,22 +62,42 @@ class Fixture(unittest.TestCase):
         self.item = dict(id=7, files=self.files, download_finished=True)
         self.url = URL
         self.api = Mock(side_effect=self.reply)
-        self.tag = '"stable"'
+        self.tag, self.date, self.size = '"stable"', None, 20
         self.send = Mock(side_effect=self.probe)
+        self.read = Mock(side_effect=lambda source, start, length, total, modified: BYTES[start:start + length])
         self.relay = Mock(name="relay")
         self.relay.issue.return_value = LOCAL
         self.worker = TorBox(self.inputs, self.driver, Settings.from_env(ENV), relay=self.relay,
-                             secret=self.secret, api=self.api, resolve=lambda *_: ["1.1.1.1"], send=self.send)
+                             secret=self.secret, api=self.api, resolve=lambda *_: ["1.1.1.1"], send=self.send,
+                             read=self.read)
 
     def reply(self, target, headers):
-        data = self.item if "/mylist?" in target else self.url
+        data = self.item if "/mylist?" in target or "/myitem?" in target else self.url
         return 200, "", json.dumps(dict(success=True, data=data)).encode()
 
     def probe(self, method, source, headers):
         self.assertNotIn(KEY, repr(headers))
+        validators = {name: value for name, value in (("etag", self.tag), ("last-modified", self.date)) if value}
         if method == "HEAD":
-            return Probe(200, {"content-length": "20", "etag": self.tag})
-        return Probe(206, {"content-length": "1", "content-range": "bytes 0-0/20", "etag": self.tag})
+            return Probe(200, {"content-length": str(self.size)} | validators)
+        return Probe(206, {"content-length": "1", "content-range": f"bytes 0-0/{self.size}"} | validators)
+
+    def undated(self, size=20, digest=None):
+        """A file server that sends a Last-Modified date and no ETag."""
+        self.tag, self.date, self.size = None, DATE, size
+        self.files[0]["size"] = size
+        if digest is not None:
+            self.files[0]["opensubtitles_hash"] = digest
+        self.driver.storage.maximum = max(100, size)
+
+    def logged(self):
+        """Run one pass and return what it wrote to standard error."""
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out):
+            self.worker.tick()
+        for secret in (KEY, "temporary-canary", "filename-canary", "cdn.example.org", DATE):
+            self.assertNotIn(secret, out.getvalue())
+        return out.getvalue()
 
     def test_auto_label_is_from_selected_file_not_signed_url(self):
         self.worker.settings = replace(self.worker.settings, import_auto_accept=True)
@@ -99,9 +132,11 @@ class Fixture(unittest.TestCase):
         target, headers = self.api.call_args.args
         self.assertEqual(headers, {})
         self.assertEqual(target, "/v1/api/torrents/requestdl?torrent_id=7&file_id=0&token=" + quote(KEY))
-        (jid, upstream, size, tag, deadline), = [call.args for call in self.relay.issue.call_args_list]
-        self.assertEqual((jid, upstream.destination.url, size, tag, deadline),
-                         (self.jid, URL, 20, self.tag, self.now + 3600))
+        self.assertEqual(self.api.call_args_list[0].args[0], "/v1/api/torrents/myitem?id=7")
+        (jid, upstream, size, tag, deadline, modified), = [call.args for call in self.relay.issue.call_args_list]
+        self.assertEqual((jid, upstream.destination.url, size, tag, deadline, modified),
+                         (self.jid, URL, 20, self.tag, self.now + 3600, None))
+        self.read.assert_not_called()      # an ETag is the validator: the content is not sampled
         method, urls, opts = self.rpc.call.call_args.args
         self.assertEqual((method, urls, opts["out"]), ("addUri", [LOCAL.destination.url], "media.mp4"))
         self.assertEqual((opts["split"], opts["max-connection-per-server"]), ("4", "4"))
@@ -217,6 +252,147 @@ class Fixture(unittest.TestCase):
         self.files[0]["id"] = 20
         self.files.append({"id": 31, "size": 20, "name": "Other.mkv"})
         return dict(type="torbox", kind="torrent", item=7, file=31)
+
+    # -- a file server that sends no ETag ------------------------------------------------------
+
+    def test_without_an_etag_the_length_and_date_stand_in(self):
+        self.undated()
+        self.assertEqual(self.logged(), "")
+        self.assertEqual(self.q.get(self.jid)["state"], "downloading")
+        tag = surrogate(20, DATE)
+        (jid, upstream, size, granted, deadline, modified), = [call.args for call in self.relay.issue.call_args_list]
+        self.assertEqual((jid, upstream.destination.url, size, granted, deadline, modified),
+                         (self.jid, URL, 20, tag, self.now + 3600, DATE))
+        method, urls, opts = self.rpc.call.call_args.args
+        self.assertEqual((method, urls), ("addUri", [LOCAL.destination.url]))
+        self.assertEqual((opts["expected-size"], opts["expected-etag"]), ("20", tag))
+        self.assertEqual((opts["split"], opts["max-connection-per-server"]), ("4", "4"))
+        self.read.assert_not_called()      # 20 bytes hold no two 64 KiB windows
+
+    def test_without_an_etag_or_a_usable_date_nothing_is_fetched(self):
+        for date in (None, "", "yesterday", "Tue, 03 Mar 2026 09:15:42", "Tue, 03 Mar 2026 09:15:42 UTC",
+                     "Tuesday, 03-Mar-26 09:15:42 GMT", "Tue Mar  3 09:15:42 2026", DATE.lower(), DATE + " "):
+            with self.subTest(date=date):
+                self.setUp()        # a new queue and job for each date
+                self.undated()
+                self.date = date
+                self.assertEqual(self.logged(), f"media-inbox: job {self.jid} provider reply refused (validator)\n")
+                job = self.q.get(self.jid)
+                self.assertEqual((job["state"], job["attempts"], job["last_error_code"]),
+                                 ("failed", 0, "invalid-response"))
+                self.relay.issue.assert_not_called()
+                self.rpc.call.assert_not_called()
+                self.read.assert_not_called()
+
+    def test_a_date_that_differs_between_head_and_get_is_no_validator(self):
+        self.undated()
+        self.send.side_effect = lambda method, source, headers: (
+            Probe(200, {"content-length": "20", "last-modified": "Tue, 03 Mar 2026 09:15:43 GMT"})
+            if method == "HEAD" else
+            Probe(206, {"content-length": "1", "content-range": "bytes 0-0/20", "last-modified": DATE}))
+        self.assertEqual(self.logged(), f"media-inbox: job {self.jid} provider reply refused (validator)\n")
+        self.assertEqual(self.q.get(self.jid)["last_error_code"], "invalid-response")
+        self.relay.issue.assert_not_called()
+
+    def test_without_an_etag_the_content_is_compared_with_the_providers_hash(self):
+        self.undated(BIG, oshash(BYTES))
+        self.assertEqual(self.logged(), "")
+        self.assertEqual(self.q.get(self.jid)["state"], "downloading")
+        self.assertEqual([call.args[1:] for call in self.read.call_args_list],
+                         [(0, WINDOW, BIG, DATE), (BIG - WINDOW, WINDOW, BIG, DATE)])
+        for call in self.read.call_args_list:
+            self.assertEqual(call.args[0].destination.url, URL)     # the vetted upstream, not the relay's URL
+        self.assertEqual(self.relay.issue.call_args.args[3:], (surrogate(BIG, DATE), self.now + 3600, DATE))
+        self.assertEqual(self.rpc.call.call_args.args[2]["expected-etag"], surrogate(BIG, DATE))
+
+    def test_content_that_is_not_the_listed_file_goes_to_review_before_any_download(self):
+        for position in (0, WINDOW - 1, BIG - WINDOW, BIG - 1):
+            with self.subTest(position=position):
+                self.setUp()
+                listed = BYTES[:position] + bytes([BYTES[position] ^ 1]) + BYTES[position + 1:]
+                self.undated(BIG, oshash(listed))
+                self.assertEqual(self.logged(), f"media-inbox: job {self.jid} needs review (provider content differs)\n")
+                job = self.q.get(self.jid)
+                self.assertEqual((job["state"], job["attempts"], job["last_error_code"]), ("review", 0, None))
+                self.relay.issue.assert_not_called()
+                self.rpc.call.assert_not_called()
+
+    def test_the_content_is_not_sampled_without_a_well_formed_hash_or_for_a_short_file(self):
+        right = oshash(BYTES)
+        cases = [(BIG, digest) for digest in (None, "", right[:15], right + "0", right.upper(), "g" * 16,
+                                              right + "\n", int(right, 16), [right])]
+        cases.append((2 * WINDOW - 1, right))
+        for size, digest in cases:
+            with self.subTest(size=size, digest=digest):
+                self.setUp()
+                self.undated(size)
+                self.files[0]["opensubtitles_hash"] = digest
+                self.assertEqual(self.logged(), "")
+                self.assertEqual(self.q.get(self.jid)["state"], "downloading")
+                self.read.assert_not_called()
+
+    def test_a_window_that_cannot_be_read_spends_a_retry_or_is_refused(self):
+        self.undated(BIG, oshash(BYTES))
+        self.read.side_effect = Retry(0)
+        self.assertEqual(self.logged(), "")
+        job = self.q.get(self.jid)
+        self.assertEqual((job["state"], job["attempts"]), ("queued", 1))
+        self.now += 60
+        self.read.side_effect = Rejected("invalid-response")
+        self.assertEqual(self.logged(), f"media-inbox: job {self.jid} provider reply refused (content)\n")
+        self.assertEqual(self.q.get(self.jid)["last_error_code"], "invalid-response")
+        self.relay.issue.assert_not_called()
+        self.rpc.call.assert_not_called()
+
+    def test_a_closed_gate_holds_before_the_content_is_read(self):
+        self.undated(BIG, oshash(BYTES))
+        self.driver.gate = lambda *_: self.send.call_count < 2      # closes once the probe has answered
+        self.assertEqual(self.logged(), "")
+        self.assertEqual(self.send.call_count, 2)
+        self.read.assert_not_called()
+        self.relay.issue.assert_not_called()
+        job = self.q.get(self.jid)
+        self.assertEqual((job["state"], job["attempts"]), ("resolving", 0))
+
+    def test_the_providers_hash_is_never_listed(self):
+        self.pack()
+        for entry in self.files:
+            entry["opensubtitles_hash"] = oshash(BYTES)
+        self.worker.tick()
+        listing = self.worker.choices(self.jid)
+        self.assertEqual([sorted(row) for row in listing["files"]], [["file", "name", "size"]] * 2)
+        self.assertNotIn(oshash(BYTES), repr(listing))
+
+    def test_each_refused_step_is_named_once_and_nothing_else_is_said(self):
+        def item():
+            self.item["download_finished"] = "yes"
+
+        def link():
+            self.url = [URL]
+
+        def probe():
+            self.send.side_effect = lambda method, source, headers: (
+                Probe(200, {"content-length": "20"}) if method == "HEAD" else
+                Probe(206, {"content-length": "2", "content-range": "bytes 0-1/20"}))
+
+        def grant():
+            self.relay.issue.side_effect = ValueError("invalid grant")
+
+        for spoil in (item, link, probe, grant):
+            with self.subTest(step=spoil.__name__):
+                self.setUp()
+                spoil()
+                self.assertEqual(self.logged(),
+                                 f"media-inbox: job {self.jid} provider reply refused ({spoil.__name__})\n")
+                job = self.q.get(self.jid)
+                self.assertEqual((job["state"], job["last_error_code"]), ("failed", "invalid-response"))
+                self.rpc.call.assert_not_called()
+
+    def test_other_refusals_are_not_logged_as_replies(self):
+        self.api.side_effect = lambda target, headers: (403, "", b"{}")
+        self.assertEqual(self.logged(), "")
+        self.assertNotEqual(self.q.get(self.jid)["last_error_code"], "invalid-response")
+        self.rpc.call.assert_not_called()
 
     def test_pending_pack_requires_fresh_file_id(self):
         choice = self.pack()
@@ -631,3 +807,103 @@ class Fixture(unittest.TestCase):
                 method, urls, opts = self.rpc.call.call_args.args
                 self.assertEqual(urls, [LOCAL.destination.url])
                 self.assertEqual((opts["split"], opts["max-connection-per-server"]), (wanted, wanted))
+
+
+class Window(unittest.TestCase):
+    """`window` reads one exact range of a vetted object, through `security.connection` alone."""
+
+    SOURCE = security.Vetted(security.Destination("https", "cdn.example.org", 443, "/file?signature=temporary-canary"),
+                             (ipaddress.ip_address("9.9.9.9"),))
+
+    class Wire:
+        def __init__(self, case):
+            self.case = case
+
+        def request(self, method, target, headers=None):
+            self.case.sent.append((method, target, dict(headers or {})))
+            if self.case.broken:
+                raise OSError("cannot reach https://cdn.example.org/file?signature=temporary-canary")
+
+        def getresponse(self):
+            return self.case.answer
+
+        def close(self):
+            self.case.closed += 1
+
+    class Answer:
+        def __init__(self, status, body, pairs):
+            self.status, self.body, self.headers = status, io.BytesIO(body), http.client.HTTPMessage()
+            for name, value in pairs:
+                self.headers[name] = value
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.body.close()
+
+        def read(self, amount=-1):
+            return self.body.read(amount)
+
+    def setUp(self):
+        self.sent, self.closed, self.broken = [], 0, False
+        self.dialled = self.enterContext(patch("media_inbox.security.connection",
+                                               side_effect=lambda source: self.Wire(self)))
+        self.resolved = self.enterContext(patch("media_inbox.security.system_resolve",
+                                                side_effect=AssertionError("resolved")))
+
+    def answer_with(self, status=206, body=BYTES[100:164], **fields):
+        pairs = {"Content-Range": f"bytes 100-163/{BIG}", "Content-Length": "64", "Last-Modified": DATE}
+        pairs |= {name.replace("_", "-"): value for name, value in fields.items()}
+        self.answer = self.Answer(status, body, [pair for pair in pairs.items() if pair[1] is not None])
+
+    def read(self):
+        return window(self.SOURCE, 100, 64, BIG, DATE)
+
+    def test_the_exact_range_is_asked_of_the_vetted_source_and_returned(self):
+        self.answer_with()
+        self.assertEqual(self.read(), BYTES[100:164])
+        self.dialled.assert_called_once_with(self.SOURCE)
+        self.assertEqual(self.sent, [("GET", "/file?signature=temporary-canary", {"Range": "bytes=100-163"})])
+        self.assertEqual(self.closed, 1)
+        self.resolved.assert_not_called()
+
+    def test_any_other_reply_is_refused(self):
+        cases = {
+            "whole object": dict(status=200), "no content": dict(status=204), "redirect": dict(status=302),
+            "not satisfiable": dict(status=416),
+            "other range": dict(Content_Range=f"bytes 0-63/{BIG}"), "other total": dict(Content_Range="bytes 100-163/9"),
+            "unknown total": dict(Content_Range="bytes 100-163/*"), "no range": dict(Content_Range=None),
+            "other length": dict(Content_Length="63"), "no length": dict(Content_Length=None),
+            "other date": dict(Last_Modified="Tue, 03 Mar 2026 09:15:43 GMT"), "no date": dict(Last_Modified=None),
+            "chunked": dict(Transfer_Encoding="chunked"), "encoded": dict(Content_Encoding="gzip"),
+            "short body": dict(body=BYTES[100:163]), "long body": dict(body=BYTES[100:165]),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                self.answer_with(**change)
+                with self.assertRaises(Rejected) as caught:
+                    self.read()
+                self.assertEqual(caught.exception.args, ("invalid-response",))
+        self.assertEqual(self.closed, len(cases))
+
+    def test_a_field_sent_twice_is_refused(self):
+        for name, value in (("Last-Modified", DATE), ("Content-Range", f"bytes 100-163/{BIG}"), ("Content-Length", "64")):
+            with self.subTest(field=name):
+                self.answer_with()
+                self.answer.headers[name] = value
+                with self.assertRaises(Rejected):
+                    self.read()
+
+    def test_a_link_that_no_longer_answers_is_tried_again(self):
+        for status in (401, 403, 404, 408, 410, 429, 500, 503):
+            with self.subTest(status=status):
+                self.answer_with(status=status)
+                with self.assertRaises(Retry):
+                    self.read()
+        self.broken = True
+        with self.assertRaises(Retry) as caught:
+            self.read()
+        self.assertNotIn("canary", repr(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertEqual(self.closed, 9)

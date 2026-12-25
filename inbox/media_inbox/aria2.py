@@ -60,6 +60,9 @@ class Transfer:
     range_verified: bool
     etag: str | None = field(default=None, repr=False)
     splits: int = 1
+    # The source's Last-Modified date when one usable date was seen. Only a provider without an ETag
+    # reads it (torbox.py); the engine never gets it.
+    modified: str | None = field(default=None, repr=False)
 
     def identity(self):
         if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,199}", self.name)

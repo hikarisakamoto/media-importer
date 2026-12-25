@@ -17,12 +17,13 @@ import unittest
 from unittest.mock import patch
 
 from media_inbox import security
-from media_inbox.relay import BridgeRelay, Relay
+from media_inbox.relay import BridgeRelay, Relay, surrogate
 from media_inbox.settings import ConfigError, Settings
 
 SIZE = 200_000
 DATA = hashlib.shake_256(b"relay fixture").digest(SIZE)
 ETAG = '"fixture-strong-tag"'
+DATE = "Tue, 03 Mar 2026 09:15:42 GMT"      # an upstream that sends this and no ETag
 TOKEN = "canary-target-token-0123456789"
 HOST = "files.example.org"
 TARGET = "/dl/object.mkv?token=" + TOKEN
@@ -67,6 +68,7 @@ class Provider:
 
     def __init__(self):
         self.mode, self.code, self.dialled, self.seen, self.closed = "", 302, [], [], 0
+        self.validators = [("ETag", ETAG)]      # the validator fields of every 200 and 206
 
     def __call__(self, vetted, *args, **kwargs):
         self.dialled.append(vetted)
@@ -80,10 +82,10 @@ class Provider:
             return Reply(self.code, b"canary-upstream-body: denied")
         span = headers.get("range")
         if span is None:
-            return Reply(200, DATA, [("ETag", ETAG)])
+            return Reply(200, DATA, self.validators)
         start, _, end = span.removeprefix("bytes=").partition("-")
         start, end = int(start), int(end) if end else SIZE - 1
-        return Reply(206, DATA[start:end + 1], [("ETag", ETAG), ("Content-Range", f"bytes {start}-{end}/{SIZE}")])
+        return Reply(206, DATA[start:end + 1], [*self.validators, ("Content-Range", f"bytes {start}-{end}/{SIZE}")])
 
 
 class Wire:
@@ -124,8 +126,8 @@ class RelayCase(unittest.TestCase):
             self.assertEqual(vetted.destination.origin, ("https", HOST, 443))
             self.assertTrue(set(vetted.addresses) <= set(PUBLIC))
 
-    def issue(self, jid=JOB, *, vetted=None, size=SIZE, etag=ETAG, deadline=NOW + 600):
-        return self.relay.issue(jid, vetted or self.vetted, size, etag, deadline)
+    def issue(self, jid=JOB, *, vetted=None, size=SIZE, etag=ETAG, deadline=NOW + 600, **more):
+        return self.relay.issue(jid, vetted or self.vetted, size, etag, deadline, **more)
 
     def get(self, local=None, span="bytes=%d-%d" % SPAN, *, target=None, headers=None):
         """One request to the relay, as the engine makes it. Returns status, lower-cased headers and body."""
@@ -251,6 +253,64 @@ class RelayCase(unittest.TestCase):
             self.assertNotIn(name, forwarded)
         self.assertNotIn("canary", "\n".join(forwarded.values()).lower())
         self.assertEqual(self.closed(), 1)
+
+    # -- an upstream without an ETag -----------------------------------------------------------
+
+    def dated(self, date=DATE):
+        """A grant for an upstream that sends a Last-Modified date and no ETag."""
+        self.provider.validators = [("Last-Modified", DATE)]
+        return self.issue(etag=surrogate(SIZE, date), modified=date)
+
+    def test_the_surrogate_tag_is_strong_and_follows_length_and_date(self):
+        tag = surrogate(SIZE, DATE)
+        self.assertRegex(tag, r'^"lm-[0-9a-f]{40}"$')
+        self.assertEqual(tag, surrogate(SIZE, DATE))
+        self.assertNotEqual(tag, surrogate(SIZE + 1, DATE))
+        self.assertNotEqual(tag, surrogate(SIZE, "Tue, 03 Mar 2026 09:15:43 GMT"))
+
+    def test_a_dated_upstream_is_checked_by_date_and_the_engine_gets_the_surrogate_tag(self):
+        local = self.dated()
+        for span, status, body in (("bytes=%d-%d" % SPAN, 206, DATA[SPAN[0]:SPAN[1] + 1]), (None, 200, DATA)):
+            with self.subTest(span=span):
+                self.provider.seen.clear()
+                got, headers, received = self.get(local, span)
+                self.assertEqual((got, received), (status, body))
+                self.assertEqual(headers.get("etag"), surrogate(SIZE, DATE))
+                self.assertNotIn("last-modified", headers)      # the engine is given the tag alone
+                (_, method, target, _, forwarded), = self.provider.seen
+                self.assertEqual((method, target), ("GET", TARGET))
+                for name in ("if-match", "if-unmodified-since", "if-range", "if-none-match"):
+                    self.assertNotIn(name, forwarded)     # no precondition: the reply's date is checked
+
+    def test_a_dated_upstream_that_changes_or_drops_its_date_is_refused(self):
+        local = self.dated()
+        for validators in ([("Last-Modified", "Tue, 03 Mar 2026 09:15:43 GMT")], [], [("ETag", ETAG)],
+                           [("Last-Modified", DATE), ("Last-Modified", DATE)]):
+            with self.subTest(validators=validators):
+                self.provider.validators = validators
+                self.assertEqual(self.get(local)[0], 502)
+                self.assertEqual(self.get(local, None)[0], 502)
+        self.provider.validators = [("Last-Modified", DATE), ("ETag", '"new-upstream-tag"')]
+        status, headers, _ = self.get(local)     # an ETag the upstream sends as well is not passed on
+        self.assertEqual((status, headers.get("etag")), (206, surrogate(SIZE, DATE)))
+
+    def test_an_etag_grant_still_requires_the_etag_whatever_the_date(self):
+        self.provider.validators = [("Last-Modified", DATE)]
+        self.assertEqual(self.get()[0], 502)
+        self.provider.validators = [("ETag", ETAG), ("Last-Modified", DATE)]
+        self.assertEqual(self.get()[0], 206)
+
+    def test_a_dated_grant_needs_a_well_formed_date_and_its_own_tag(self):
+        for date in ("", "yesterday", "Tue, 03 Mar 2026 09:15:42", "Tue, 03 Mar 2026 09:15:42 UTC",
+                     "Tuesday, 03-Mar-26 09:15:42 GMT", "Tue Mar  3 09:15:42 2026", DATE + " ", " " + DATE,
+                     DATE + "\r\nX: y", 0):
+            with self.subTest(date=date), self.assertRaises(ValueError):
+                self.issue("01JFIXTUREJOB0000000000003", etag=surrogate(SIZE, str(date)), modified=date)
+        for tag in (ETAG, surrogate(SIZE + 1, DATE), surrogate(SIZE, "Wed, 04 Mar 2026 09:15:42 GMT")):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                self.issue("01JFIXTUREJOB0000000000003", etag=tag, modified=DATE)
+        self.assertEqual(self.provider.dialled, [])
+        self.assertEqual(self.get()[0], 206)      # the earlier grant still stands
 
     def test_a_request_without_a_range_returns_the_whole_object(self):
         status, headers, body = self.get(span=None)

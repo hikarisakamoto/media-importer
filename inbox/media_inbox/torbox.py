@@ -1,10 +1,14 @@
 """TorBox selection and preparation. Requires an explicitly supplied transport."""
 
 import hashlib
+import http.client
 import json
 import re
+import struct
+import sys
 import threading
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import replace
 from urllib.parse import unquote, urlencode
 
@@ -14,9 +18,11 @@ from .direct import Direct, Held, Rejected, Retry, request, retry_after
 from .inputs import torbox_source
 from .inventory import VIDEO, sanitise
 from .limits import Limits
+from .relay import surrogate
 
 RELAY_STREAMS = 4  # relay.Relay.slots: upstream streams the relay serves at once, over every transfer
 CATALOGUE_FOR = 30  # seconds one provider listing answers catalogue requests
+WINDOW = 65536  # bytes at each end of a file that its OpenSubtitles hash covers
 
 
 def _safe(value, key):
@@ -30,13 +36,52 @@ def _safe(value, key):
     raise Rejected("invalid-response")
 
 
+@contextmanager
+def _stage(jid, check):
+    """Name, in one log line, the step whose reply was refused as `invalid-response`. The job shows
+    only that code; the line holds the job and the step, never a value from the provider."""
+    try:
+        yield
+    except Rejected as refusal:
+        if refusal.args[:1] == ("invalid-response",):
+            print(f"media-inbox: job {jid} provider reply refused ({check})", file=sys.stderr, flush=True)
+        raise
+
+
+def window(source, start, length, total, modified):
+    """`length` bytes from offset `start` of a vetted object of `total` bytes. The reply must be
+    exactly that range of an object with that Last-Modified date, unencoded; anything else is
+    refused, and a link that no longer answers is tried again."""
+    last = start + length - 1
+    conn = security.connection(source)
+    try:
+        conn.request("GET", source.destination.target, headers={"Range": f"bytes={start}-{last}"})
+        with conn.getresponse() as reply:
+            if reply.status in {401, 403, 404, 408, 410, 429} or 500 <= reply.status < 600:
+                raise Retry(0)
+            fields = reply.headers
+            if (reply.status != 206 or "Transfer-Encoding" in fields or "Content-Encoding" in fields
+                    or fields.get_all("Content-Range") != [f"bytes {start}-{last}/{total}"]
+                    or fields.get_all("Content-Length") != [str(length)]
+                    or fields.get_all("Last-Modified") != [modified]):
+                raise Rejected("invalid-response")
+            data = reply.read(length + 1)
+    except (OSError, http.client.HTTPException):
+        raise Retry(0) from None
+    finally:
+        conn.close()
+    if len(data) != length:
+        raise Rejected("invalid-response")
+    return data
+
+
 class TorBox(Direct):
     due = Direct.due | {"pending-provider"}
 
     def __init__(self, inputs, driver, settings, *, relay, secret=providers.PROVIDERS,
-                 api=None, resolve=security.system_resolve, send=request):
+                 api=None, resolve=security.system_resolve, send=request, read=window):
         super().__init__(inputs, driver, resolve=resolve, send=send)
-        self.settings, self.secret, self.api = settings, secret, api
+        self.settings, self.secret, self.api, self.read = settings, secret, api, read
         # Every download goes through the relay; the engine never sees the provider's link.
         self.relay = relay
         self._listing, self._listed = threading.Lock(), None    # the catalogue kept for CATALOGUE_FOR
@@ -100,16 +145,17 @@ class TorBox(Direct):
         except providers.ProviderError:
             raise Rejected("provider-unavailable") from None
 
-    def _list(self, jid, account, ref):
+    def _list(self, jid, account, ref, hashes=None):
         if "webdl" in ref:
             # An older database may hold a web download. Its item number is not a torrent's,
             # so never look it up as one.
             raise Rejected("unsafe-source")
-        data = self._call(jid, account, "mylist", {"id": ref["item"]})
-        return self._files(data, account, ref["item"])
+        # One item by its number. The provider deprecated `mylist?id=` for this route.
+        data = self._call(jid, account, "myitem", {"id": ref["item"]})
+        return self._files(data, account, ref["item"], hashes=hashes)
 
     @staticmethod
-    def _files(data, account, item, *, catalogue=False):
+    def _files(data, account, item, *, catalogue=False, hashes=None):
         if data is None and not catalogue:
             raise Rejected("object-missing")  # the one item asked for is gone
         if (not isinstance(data, dict) or type(data.get("id")) is not int
@@ -139,6 +185,11 @@ class TorBox(Direct):
                     or "://" in name or "?" in name or entry.get("infected")):
                 raise Rejected("invalid-response")
             seen.add(fid)
+            if hashes is not None:
+                # The provider's OpenSubtitles hash of the file, when it gives a well-formed one.
+                digest = entry.get("opensubtitles_hash")
+                hashes[fid] = (digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{16}", digest)
+                               else None)
             _safe(name, account.api_key.reveal())
             leaf = name.split("/")[-1]
             if not size:
@@ -223,6 +274,19 @@ class TorBox(Direct):
             self.queue._move(db, job, "resolving", input_sha256=digest,
                              resource_ref=json.dumps({**ref, "file": fid}))
 
+    def _content(self, jid, source, size, modified, expected):
+        """Whether the object behind the link is the file the provider lists, as far as the
+        provider's OpenSubtitles hash can tell: the length plus the 64-bit sums of the first and
+        the last 64 KiB. It says nothing about the bytes between. True without a hash to compare,
+        or for a file too short to have two whole windows."""
+        if expected is None or size < 2 * WINDOW:
+            return True
+        total = size
+        for start in (0, size - WINDOW):
+            self._allowed(jid)
+            total += sum(struct.unpack(f"<{WINDOW // 8}Q", self.read(source, start, WINDOW, size, modified)))
+        return f"{total & 0xFFFFFFFFFFFFFFFF:016x}" == expected
+
     def resolve(self, job):
         jid = job["id"]
         ref = self.inputs.recover(jid)
@@ -238,7 +302,9 @@ class TorBox(Direct):
         if splits < 1:
             raise Held
         account = self._account()
-        files = self._list(jid, account, ref)
+        hashes = {}
+        with _stage(jid, "item"):
+            files = self._list(jid, account, ref, hashes)
         if files is None:
             self.queue.wait_provider(jid)
             return
@@ -260,9 +326,10 @@ class TorBox(Direct):
         if latest["control"] or latest["state"] != "resolving":
             raise Held
         deadline = self.queue.clock() + self.settings.torbox_lifetime
-        url = self._call(jid, account, "requestdl", {"torrent_id": ref["item"], "file_id": ref["file"]})
-        if not isinstance(url, str):
-            raise Rejected("invalid-response")
+        with _stage(jid, "link"):
+            url = self._call(jid, account, "requestdl", {"torrent_id": ref["item"], "file_id": ref["file"]})
+            if not isinstance(url, str):
+                raise Rejected("invalid-response")
         key = account.api_key.reveal()
         dest = security.parse(url, self.inputs.policy)
         # Only requestdl may supply an upstream. Never put a key into DNS or the path.
@@ -280,27 +347,50 @@ class TorBox(Direct):
             return response
 
         probe = Direct(self.inputs, self.driver, resolve=self.dns, send=guarded)
-        transfer = probe.probe(job, url)
+        with _stage(jid, "probe"):
+            transfer = probe.probe(job, url)
         if transfer.size != size:
             self.queue.transition(jid, "review")
             return
         if self.queue.clock() >= deadline:
             raise Retry(0)
-        if not transfer.range_verified or not transfer.etag:
-            raise Rejected("invalid-response")
+        tag, modified = transfer.etag, None
+        with _stage(jid, "validator"):
+            if not transfer.range_verified:
+                raise Rejected("invalid-response")
+            if not tag:
+                # The provider's file server may send no ETag. The object's length and its
+                # Last-Modified date then stand in for it: the relay requires that date on every
+                # upstream reply and gives the engine a tag made from both.
+                modified = transfer.modified
+                if not modified:
+                    raise Rejected("invalid-response")
+                tag = surrogate(size, modified)
+        if modified:
+            with _stage(jid, "content"):
+                same = self._content(jid, transfer.source, size, modified, hashes.get(ref["file"]))
+            if not same:
+                # The link does not lead to the file the provider lists: nothing is downloaded.
+                print(f"media-inbox: job {jid} needs review (provider content differs)",
+                      file=sys.stderr, flush=True)
+                self.queue.transition(jid, "review")
+                return
+            if self.queue.clock() >= deadline:
+                raise Retry(0)
         # The signed URL rotates. Scope the strong tag to the stable item/file IDs.
-        identity = f"{job['input_sha256']}:{transfer.etag}"
+        identity = f"{job['input_sha256']}:{tag}"
         self._allowed(jid)
         try:
-            local = self.relay.issue(jid, transfer.source, size, transfer.etag, deadline)
+            local = self.relay.issue(jid, transfer.source, size, tag, deadline, modified)
         except PermissionError:
             # Gate closed between probing the object and issuing the private URL.
             raise Held from None
         except ValueError:
             if self.queue.clock() >= deadline:
                 raise Retry(0) from None  # the link's lifetime ran out just before the grant
-            raise Rejected("invalid-response") from None
-        transfer = replace(transfer, source=local)
+            with _stage(jid, "grant"):
+                raise Rejected("invalid-response") from None
+        transfer = replace(transfer, source=local, etag=tag)
         if getattr(self.settings, "import_auto_accept", False) and suffix:
             # Only the vetted catalogue leaf, never the temporary download URL.
             with self.queue._write() as db:

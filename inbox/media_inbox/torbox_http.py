@@ -16,8 +16,10 @@ def _permitted(target, headers):
     if not isinstance(target, str) or len(target) > 4096 or not isinstance(headers, dict):
         return False
     path, _, query = target.partition("?")
-    if path == "/v1/api/torrents/mylist":
-        return (re.fullmatch(r"limit=50|id=[0-9]{1,19}", query)
+    # The account's newest items, or one item by its number: each route takes one fixed query.
+    listing = {"/v1/api/torrents/mylist": r"limit=50", "/v1/api/torrents/myitem": r"id=[0-9]{1,19}"}
+    if path in listing:
+        return (re.fullmatch(listing[path], query)
                 and set(headers) == {"Authorization"}
                 and isinstance(headers["Authorization"], str)
                 and re.fullmatch(r"Bearer [!-~]{1,2048}", headers["Authorization"]))

@@ -109,6 +109,10 @@ content encoding, or (when `expected-etag` is set) a different ETag.
 **Why.** The engine resolves names and follows the server itself, out of the inbox's sight. The size and
 ETag stop a changed or substituted object from being written past what was reserved.
 
+A provider download whose file server sends no ETag still gets an `expected-etag`: a tag the inbox makes
+from the length and the `Last-Modified` date, which only the relay sends
+([architecture.md](architecture.md#the-two-fetch-paths)).
+
 A stock aria2 accepts both options in `addUri` without an error and ignores them, so the inbox asks for
 proof. New work is held, like a closed gate, unless `aria2.getGlobalOption` lists `expected-size`. Each
 download is added paused and started only after `aria2.getOption` for it shows the size, and the ETag when

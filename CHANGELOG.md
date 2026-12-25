@@ -105,6 +105,19 @@ So far the only images are those of release candidates of 0.1.0.
 
 ### Fixed
 
+- Provider downloads work again when the provider's file server sends no ETag. Every such job failed with
+  `invalid-response`, because a strong ETag was the only validator the inbox accepted. One well-formed
+  `Last-Modified` date that `HEAD` and `GET` agree on now stands in for it: the relay requires that date
+  on every upstream reply and gives the engine a tag made from the length and the date, so the engine
+  options and their contract are unchanged. Before such a download starts, the inbox compares the first
+  and last 64 KiB of the object with the OpenSubtitles hash the provider lists for the file, when it lists
+  one; a difference sends the job to `review` and nothing is downloaded. Direct links are unchanged: a
+  date is no validator for them. Details in `docs/architecture.md` under "The two fetch paths".
+- A provider reply refused as `invalid-response` is named in the log by its step, never by a value:
+  `media-inbox: job <id> provider reply refused (<step>)`, with `item`, `link`, `probe`, `validator`,
+  `content` or `grant`. Before, nothing told which of them had failed.
+- One provider item is read with `/v1/api/torrents/myitem?id=<n>`. The provider deprecated the `id`
+  parameter of `/v1/api/torrents/mylist`, which the transport now accepts with `limit=50` only.
 - The page shows sizes in bytes, KiB, MiB, GiB or TiB by magnitude ("40.0 GiB", not "40960.0 MiB"), and a
   dash when a size is unknown.
 - The page names job states and reasons in plain words ("Waiting for the library", "Eight attempts failed.
