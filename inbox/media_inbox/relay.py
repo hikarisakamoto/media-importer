@@ -1,5 +1,6 @@
 """Private handoff of vetted TorBox downloads to aria2 on loopback or the RPC bridge."""
 
+import hashlib
 import http.client
 import ipaddress
 import math
@@ -10,7 +11,15 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import egress, security
+from .direct import HTTP_DATE
 from .settings import ConfigError
+
+
+def surrogate(size, modified):
+    """The tag the engine is given for an upstream that sends no ETag: a strong tag made from the
+    object's length and its Last-Modified date, so it changes when either does. The relay checks the
+    date on every upstream reply; the engine checks this tag on every reply of the relay."""
+    return '"lm-' + hashlib.sha256(f"{size}:{modified}".encode()).hexdigest()[:40] + '"'
 
 
 class Relay(ThreadingHTTPServer):
@@ -35,27 +44,35 @@ class Relay(ThreadingHTTPServer):
         self.thread.join()
         self.server_close()
 
-    def issue(self, jid, vetted, size, etag, deadline):
+    def issue(self, jid, vetted, size, etag, deadline, modified=None):
+        """Grant one transfer a private URL. `etag` is what the engine sees and checks. With
+        `modified` None it is also the upstream's own ETag, asked for with If-Match and required on
+        every upstream reply. With `modified` set the upstream has no ETag: `etag` must be
+        `surrogate(size, modified)`, and every upstream reply must carry that Last-Modified date."""
         dest = vetted.destination
         if (not vetted.addresses or dest.scheme != "https" or dest.port != 443
                 or security.parse(dest.url, security.Policy()) != dest):
             raise ValueError("invalid upstream")
         for address in vetted.addresses:
             security.check_address(address)
-        path = self._grant(jid, vetted, size, etag, deadline)
+        path = self._grant(jid, vetted, size, etag, deadline, modified)
         local = security.Destination("http", self.bind_address[0], self.server_port, path)
         return security.Vetted(local, (ipaddress.ip_address(local.host),))
 
-    def _grant(self, jid, upstream, size, etag, deadline):
+    def _grant(self, jid, upstream, size, etag, deadline, modified=None):
         if (type(size) is not int or not 0 < size < 2**63
                 or not math.isfinite(deadline) or deadline <= self.clock()
                 or not re.fullmatch(r'"[!#-~]{1,256}"', etag or "")):
+            raise ValueError("invalid grant")
+        if modified is not None and (not isinstance(modified, str) or not HTTP_DATE.fullmatch(modified)
+                                     or etag != surrogate(size, modified)):
             raise ValueError("invalid grant")
         path = "/" + secrets.token_urlsafe(32)
         with self.lock:
             now = self.clock()
             self.grants = {k: g for k, g in self.grants.items() if now < g[-1]}
-            self.grants[jid] = (path, upstream, size, etag, deadline)
+            # The deadline stays last: retain() and current() read it as g[-1].
+            self.grants[jid] = (path, upstream, size, etag, modified, deadline)
         return path
 
     def connect(self, upstream):
@@ -137,10 +154,13 @@ class Handler(BaseHTTPRequestHandler):
             self.server.slots.release()
 
     def stream(self, grant):
-        _, upstream, size, tag, _ = grant
+        _, upstream, size, tag, modified, _ = grant
         ranges = self.headers.get_all("Range", [])
         start, end = 0, size - 1
-        headers = {"If-Match": tag}
+        # The upstream's validator: its ETag, or its Last-Modified date when it sends no ETag. What
+        # counts is the reply's own field, checked below. A date goes out with no precondition:
+        # servers compare one in their own ways, and a refusal there would say nothing more.
+        headers = {"If-Match": tag} if modified is None else {}
         if ranges:
             match = re.fullmatch(r"bytes=([0-9]{1,19})-([0-9]{0,19})", ranges[0])
             if len(ranges) != 1 or not match:
@@ -154,6 +174,11 @@ class Handler(BaseHTTPRequestHandler):
         expected = {"Content-Length": str(remaining), "ETag": tag}
         if ranges:
             expected["Content-Range"] = f"bytes {start}-{end}/{size}"
+        # What the upstream must send, each field exactly once; `expected` is what the engine gets.
+        required = dict(expected)
+        if modified is not None:
+            del required["ETag"]
+            required["Last-Modified"] = modified
         conn, target = self.server.connect(upstream)
         started = False
         next_check = time.monotonic() + 5
@@ -164,7 +189,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_error(403)
                 if (r.status != status or "Transfer-Encoding" in r.headers
                         or "Content-Encoding" in r.headers or (not ranges and "Content-Range" in r.headers)
-                        or any(r.headers.get_all(k) != [v] for k, v in expected.items())):
+                        or any(r.headers.get_all(k) != [v] for k, v in required.items())):
                     return self.send_error(502)
                 if self.server.current(self.path) is not grant:
                     return self.send_error(403)

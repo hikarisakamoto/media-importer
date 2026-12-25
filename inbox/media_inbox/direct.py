@@ -25,6 +25,11 @@ class Held(Exception):
     pass
 
 
+# An HTTP date in its one current form (RFC 9110, IMF-fixdate), as a Last-Modified field carries it.
+HTTP_DATE = re.compile(r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9]{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+                       r" [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT")
+
+
 @dataclass(frozen=True, repr=False)
 class Probe:
     status: int
@@ -40,7 +45,7 @@ def request(method, source, headers):
     try:
         conn.request(method, source.destination.target, headers=dict(headers))
         with conn.getresponse() as response:
-            data = {}
+            data, dates = {}, []
             for key, value in response.getheaders():
                 key = key.lower()
                 if key in {"location", "content-length", "content-range", "etag", "retry-after",
@@ -48,6 +53,11 @@ def request(method, source, headers):
                     if key in data:
                         raise Rejected("invalid-response")
                     data[key] = value.strip()
+                elif key == "last-modified":
+                    dates.append(value.strip())
+            if len(dates) == 1 and HTTP_DATE.fullmatch(dates[0]):
+                # Optional, and never a reason to refuse a reply: sent twice or malformed, it is dropped.
+                data["last-modified"] = dates[0]
             if method == "GET" and response.status == 206:
                 if ("transfer-encoding" in data or data.get("content-length") != "1"
                         or len(response.read(1)) != 1):
@@ -160,13 +170,19 @@ class Direct:
             raise Rejected("invalid-response")
         if not tag or not re.fullmatch(r'"[!#-~]{1,256}"', tag):
             tag = None
+        # One well-formed date that HEAD and GET agree on, else none. It changes nothing for a direct
+        # link, whose only validator is a strong ETag.
+        modified = h.get("last-modified")
+        if (not modified or not HTTP_DATE.fullmatch(modified)
+                or head.headers.get("last-modified", modified) != modified):
+            modified = None
         # Signed paths, attachment names and query strings can all contain secrets.
         suffix = re.search(r"\.(mkv|mp4|mov|avi|m4v|webm|ts|m2ts)$",
                            source.destination.target.partition("?")[0].lower())
         name = "media" + (suffix[0] if suffix else ".unknown")
         # A strong ETag is scoped to one resource. The driver persists only a digest.
         identity = f"{job['input_sha256']}:{source.destination.url}:{tag}" if tag else None
-        return Transfer(source, name, int(length), identity, ranged, tag)
+        return Transfer(source, name, int(length), identity, ranged, tag, modified=modified)
 
     def tick(self):
         """One pass over matching inputs. Reconcile unknown sends before any new work.

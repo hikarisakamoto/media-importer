@@ -170,6 +170,30 @@ class Resolve(Case):
         self.assertEqual((transfers[0].size, transfers[0].range_verified), (4096, False))
         self.assertEqual(self.row(other)["state"], "resolving")
 
+    def test_a_date_is_reported_only_when_head_and_get_agree_and_reaches_no_engine_option(self):
+        date, later = "Wed, 21 Oct 2026 07:28:00 GMT", "Thu, 22 Oct 2026 07:28:00 GMT"
+        dated = {"last-modified": date}
+        cases = {"both": (head(**dated), part(**dated), date), "get only": (head(), part(**dated), date),
+                 "no head": (Probe(405), part(**dated), date), "head only": (head(**dated), part(), None),
+                 "they differ": (head(**{"last-modified": later}), part(**dated), None),
+                 "malformed": (head(), part(**{"last-modified": "21 Oct 2026"}), None), "none": (head(), part(), None)}
+        for number, (name, (first, second, expected)) in enumerate(cases.items()):
+            with self.subTest(replies=name):
+                job = self.submit(f"https://files.example.org/{number}/a.mkv", head_reply=first, get_reply=second)
+                transfers = []
+                with mock.patch.object(self.driver, "dispatch", side_effect=lambda jid, transfer: transfers.append(transfer)):
+                    self.direct.tick()
+                (transfer,) = transfers
+                self.assertEqual((transfer.modified, transfer.etag, transfer.range_verified), (expected, '"v1"', True))
+                self.assertNotIn("modified", repr(transfer))
+                self.queue.request_control(job, "cancel")
+                self.queue.finish_control(job, "cancel")
+        job = self.submit(head_reply=head(**dated), get_reply=part(**dated))
+        self.direct.tick()
+        self.assertEqual(self.outcome(job), ("downloading", None))
+        self.assertNotIn("07:28:00", repr(self.sent[-1]))   # the engine is told the ETag alone
+        self.assertNotIn(date, self.dump())
+
     def test_head_without_metadata_is_enough(self):
         job = self.submit(head_reply=Probe(200))
         self.direct.tick()
@@ -1026,8 +1050,21 @@ class Request(unittest.TestCase):
             f"X-Amz-Request-Id: {TOKEN}", f"Link: <https://cdn.example.net/{TOKEN}>; rel=duplicate",
             "Accept-Ranges: bytes", "Last-Modified: Wed, 21 Oct 2026 07:28:00 GMT", "Server: synthetic"])
         self.assertEqual(reply.headers, {"content-length": "1000", "etag": '"v1"',
-                                         "content-type": "video/x-matroska", "retry-after": "5"})
+                                         "content-type": "video/x-matroska", "retry-after": "5",
+                                         "last-modified": "Wed, 21 Oct 2026 07:28:00 GMT"})
         self.assertNotIn(TOKEN, repr(reply.headers))
+
+    def test_a_date_is_kept_only_once_and_well_formed(self):
+        date = "Wed, 21 Oct 2026 07:28:00 GMT"
+        for name, lines in {"twice": [f"Last-Modified: {date}"] * 2,
+                            "two dates": [f"Last-Modified: {date}", "Last-Modified: Thu, 22 Oct 2026 07:28:00 GMT"],
+                            "no zone": ["Last-Modified: Wed, 21 Oct 2026 07:28:00"],
+                            "older form": ["Last-Modified: Wednesday, 21-Oct-26 07:28:00 GMT"],
+                            "not a date": [f"Last-Modified: {TOKEN}"], "empty": ["Last-Modified:"]}.items():
+            with self.subTest(date=name):      # dropped, and never a reason to refuse the reply
+                self.assertEqual(self.ask("HEAD", 200, ["Content-Length: 5", *lines]).headers, {"content-length": "5"})
+        self.assertEqual(self.ask("HEAD", 200, ["Content-Length: 5", f"LAST-MODIFIED:  {date} "]).headers,
+                         {"content-length": "5", "last-modified": date})
 
     def test_repeated_headers_are_refused(self):
         repeats = {
