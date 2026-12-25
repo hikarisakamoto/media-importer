@@ -12,6 +12,7 @@ from urllib.parse import parse_qsl
 from .auth import COOKIE, Denied, Request, _cookie
 from .db import Admission, Capacity, Conflict, Duplicate, STATES
 from .direct import Held, Rejected, Retry
+from .addon import DIGEST, HASH, Hint, Unresolved
 from .inputs import Resubmit, torbox_ref
 from .organise import _label
 from .providers import ProviderError
@@ -36,7 +37,8 @@ DENIALS = {400: "bad-request", 401: "unauthorized", 403: "forbidden", 413: "body
 # Why a submission was refused. Each is a fixed string raised by the parser, the destination check or
 # the input store, never text from the link; docs/interface.md has one sentence per code.
 REFUSALS = frozenset({"invalid-input", "characters", "scheme", "credentials", "host", "port", "addon",
-                      "dns", "address", "unsupported-source", "invalid-selection", "provider-disabled"})
+                      "dns", "address", "unsupported-source", "invalid-selection", "provider-disabled",
+                      "link-unreadable", "link-unreachable", "not-cached"})
 
 
 class Refused(ValueError):
@@ -339,7 +341,7 @@ class Jobs:
         except ValueError as exc:
             # Only a bare code from the parser or the input store is passed on; anything else is
             # invalid-input.
-            coded = isinstance(exc, DestinationError) or type(exc) is ValueError
+            coded = isinstance(exc, (DestinationError, Unresolved)) or type(exc) is ValueError
             raise Refused(exc.args[0] if coded and len(exc.args) == 1 else "invalid-input") from None
 
     def _admit(self, name, data, canary):
@@ -355,21 +357,48 @@ class Jobs:
             if ref := torbox_ref(data["url"]):
                 data = {"source": ref}
         if set(data) == {"url"} and isinstance(data["url"], str):
-            vet(parse(data["url"], self.inputs.policy), self.resolve)
-            job_id = self.inputs.direct(data["url"], submitter=name, admission=admission)
+            try:
+                vet(parse(data["url"], self.inputs.policy), self.resolve)
+            except DestinationError as refusal:
+                # With the provider enabled, a stream add-on's playback link is read down to the
+                # provider item it plays; without it, the link stays refused as before.
+                if refusal.args != ("addon",) or self.torbox is None:
+                    raise
+                self.providers.require_torbox()
+                item, file = self.torbox.locate(data["url"])
+                job_id = self.inputs.torbox(item, file, submitter=name, admission=admission)
+            else:
+                job_id = self.inputs.direct(data["url"], submitter=name, admission=admission)
         elif set(data) == {"source"} and isinstance(data["source"], dict):
             source = data["source"]
             # Torrent items are the only provider source; "kind" may name them and nothing else.
-            if (source.get("type") != "torbox" or source.get("kind", "torrent") != "torrent"
-                    or set(source) - {"kind"} not in ({"type", "item"}, {"type", "item", "file"})
-                    or ("file" in source and source["file"] is None)):
+            if source.get("type") != "torbox" or source.get("kind", "torrent") != "torrent":
+                raise ValueError
+            keys = set(source) - {"kind", "type"}
+            hint = self._hint(source, keys) if "hash" in keys else None
+            if hint is None and (keys not in ({"item"}, {"item", "file"}) or source.get("file", 0) is None):
                 raise ValueError
             self.providers.require_torbox()
-            job_id = self.inputs.torbox(source["item"], source.get("file"),
-                                        submitter=name, admission=admission)
+            if hint and self.torbox is None:
+                raise ValueError("provider-disabled")
+            item, file = self.torbox.locate(hint=hint) if hint else (source["item"], source.get("file"))
+            job_id = self.inputs.torbox(item, file, submitter=name, admission=admission)
         else:
             raise ValueError
         return 201, {"id": job_id, "state": "queued"}
+
+    def _hint(self, source, keys):
+        """A torrent a client read out of a pasted link on its own device: its info hash, and
+        optionally the digest of the file's name and the season and episode."""
+        numbers = [source.get("season"), source.get("episode")]
+        if (not keys <= {"hash", "name", "season", "episode"}
+                or ("season" in keys) != ("episode" in keys)
+                or not isinstance(source["hash"], str) or not HASH.fullmatch(source["hash"])
+                or ("name" in keys and not (isinstance(source["name"], str) and DIGEST.fullmatch(source["name"])))
+                or ("season" in keys and not (all(type(n) is int for n in numbers)
+                                              and 0 <= numbers[0] <= 99 and 1 <= numbers[1] <= 999))):
+            raise ValueError
+        return Hint(source["hash"].lower(), source.get("name"), tuple(numbers) if "season" in keys else None)
 
 
 class JobHandler(BaseHTTPRequestHandler):

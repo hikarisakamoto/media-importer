@@ -71,6 +71,26 @@ So far the only images are those of release candidates of 0.1.0.
 
 ### Added
 
+- A stream add-on's playback link can be pasted as it is, with or without a file name in it. With the
+  provider enabled, `POST /api/v1/jobs` reads which torrent such a link plays (from the link, or from the
+  address its host redirects to: one request, never followed), finds the torrent among the newest 50 items
+  of the provider account or adds it there **only if the provider already holds it**, and queues the
+  provider item. The file is the one the link names, else the one with its season and episode, else the
+  item's only video; otherwise the owner picks it (`pending-selection`). The link is never stored or
+  logged. Before, such a link was always refused as `addon`, and the clients could match only links that
+  carry a file name. New refusal reasons: `link-unreadable`, `link-unreachable` and `not-cached`.
+  Details in `docs/architecture.md` under "A pasted add-on link".
+- `POST /api/v1/jobs` accepts `{"source":{"type":"torbox","hash":…}}`, with optional `name` (a digest) and
+  `season` with `episode`, for a client that read the link itself.
+- `mimport` reads the torrent on the person's own machine and sends the inbox only its hash and what the
+  link says about the file: it asks the link's host once with `curl` (no token, nothing followed) when the
+  link holds no hash. `stream.js` has the reader, `streamTorrent`, and `streamPlayback`;
+  `tests/vectors/torrent_link_vectors.json` holds the cases it shares with the inbox's reader.
+- The inbox page sends a pasted playback link to the inbox when it cannot match it by file name on the
+  device.
+- The provider transport has one write beside its three reads: the form that adds a torrent by its info
+  hash with `add_only_if_cached=true`. No other form or field can be posted.
+
 - Documentation: architecture, invariants, HTTP interface, configuration, share targets and contracts in
   `docs/`, and a Compose example in `examples/compose/`.
 - Continuous integration for public copies of the repository: unit and client tests, both image builds

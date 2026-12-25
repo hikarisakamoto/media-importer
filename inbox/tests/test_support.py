@@ -12,7 +12,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ENV_EXAMPLE = ROOT / "examples" / "compose" / "inbox.env.example"
 SHARE_RECIPES = ROOT / "docs" / "share-targets.md"
-FIXTURES = (ENV_EXAMPLE, SHARE_RECIPES)
+TORRENT_LINKS = ROOT / "tests" / "vectors" / "torrent_link_vectors.json"
+FIXTURES = (ENV_EXAMPLE, SHARE_RECIPES, TORRENT_LINKS)
 
 
 def in_image() -> bool:

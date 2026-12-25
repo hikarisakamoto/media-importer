@@ -13,6 +13,7 @@ import zlib from "node:zlib";
 const SCRIPT = fileURLToPath(new URL("../../inbox/media_inbox/stream.js", import.meta.url));
 const SOURCE = readFileSync(SCRIPT, "utf8");
 const VECTORS = JSON.parse(readFileSync(new URL("../vectors/stream_vectors.json", import.meta.url), "utf8")).vectors;
+const TORRENTS = JSON.parse(readFileSync(new URL("../vectors/torrent_link_vectors.json", import.meta.url), "utf8")).vectors;
 const GRAMMAR = /^(?:item [0-9]+)?(?:(?:^| )index [0-9]+)?(?: size [0-9]+)?$/;
 const HASH = "0123456789abcdef0123456789abcdef01234567";
 const OTHER = "89abcdef0123456789abcdef0123456789abcdef";
@@ -84,7 +85,12 @@ test("a classic script with no Node, network or DOM object decides the same", as
   for (const name of ["process", "require", "module", "fetch", "XMLHttpRequest", "WebSocket", "document", "navigator"]) {
     assert.equal(vm.runInContext(`typeof ${name}`, sandbox), "undefined", name);
   }
-  assert.deepEqual(Object.keys(sandbox).sort(), ["TextDecoder", "TextEncoder", "crypto", "streamFilenameDigest", "streamHint"]);
+  assert.deepEqual(Object.keys(sandbox).sort(), ["TextDecoder", "TextEncoder", "crypto", "streamFilenameDigest", "streamHint",
+                                                 "streamPlayback", "streamTorrent"]);
+  for (const vector of TORRENTS) {
+    assert.equal(await sandbox.streamTorrent(vector.text), vector.expect, vector.note);
+    assert.equal(await sandbox.streamPlayback(vector.text), vector.asks, vector.note);
+  }
   for (const vector of VECTORS) {
     assert.equal(await sandbox.streamHint(vector.input), HINTS[vector.id] ?? "", vector.id);
     assert.equal(await sandbox.streamFilenameDigest(vector.input), await digest(vector.input), vector.id);
@@ -468,6 +474,31 @@ test("only the exact hosted link is read: scheme, host, path, no query or fragme
   ]) {
     assert.equal(await digest(bad), "", bad.slice(0, 90));
   }
+});
+
+test("streamTorrent and streamPlayback decide the shared cases as the inbox's reader does", async () => {
+  assert.ok(TORRENTS.length >= 40);
+  for (const vector of TORRENTS) {
+    assert.equal(await globalThis.streamTorrent(vector.text), vector.expect, vector.note);
+    assert.equal(await globalThis.streamPlayback(vector.text), vector.asks, vector.note);
+  }
+});
+
+test("streamTorrent takes text within the bound only and never throws", async () => {
+  const link = "https://t.example.org/x/" + HASH;
+  for (const bad of [undefined, null, 7, {}, [link], "", link + "\n", " " + link, link + "\u0000"]) {
+    assert.equal(await globalThis.streamTorrent(bad), "");
+    assert.equal(await globalThis.streamPlayback(bad), false);
+  }
+  const fits = "https://t.example.org/" + "a".repeat(8192 - 63) + "/" + HASH;
+  assert.equal(fits.length, 8192);
+  assert.equal(await globalThis.streamTorrent(fits), "hash " + HASH);
+  assert.equal(await globalThis.streamTorrent(fits.replace("/a", "/aa")), "");
+  // What it returns holds the hash, a digest and numbers: never a name, a host or a settings chunk.
+  const full = await globalThis.streamTorrent(
+    "https://comet.example.org/SETTINGS-CHUNK/playback/" + HASH + "/0/8/1/3?torrent_name=Lantern.S01E03.mkv&name=Lantern");
+  assert.equal(full, "hash " + HASH + " name " + sha("Lantern.S01E03.mkv") + " episode 1 3");
+  assert.ok(!/Lantern|SETTINGS|comet/.test(full));
 });
 
 test("node stream.js reads stdin only and prints the hint and a line feed", () => {

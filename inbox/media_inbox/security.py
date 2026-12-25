@@ -129,8 +129,10 @@ def _check_host(host: str) -> Address | None:
     return None
 
 
-def parse(url: str, policy: Policy) -> Destination:
-    """Check the scheme, credentials, host form and port, and reject addon wrappers."""
+def parse(url: str, policy: Policy, *, addon: bool = False) -> Destination:
+    """Check the scheme, credentials, host form and port, and reject addon wrappers. With `addon`
+    an addon wrapper passes every other check and is returned: only `addon.ask` asks for that,
+    for the one request that reads which torrent such a link names."""
     if not url.isascii() or any(c.isspace() or c == "\\" or ord(c) < 32 or ord(c) == 127 for c in url):
         raise DestinationError("characters")
     try:
@@ -155,11 +157,10 @@ def parse(url: str, policy: Policy) -> Destination:
     port = port if port is not None else {"https": 443, "http": 80}[scheme]
     if port not in policy.allowed_ports:
         raise DestinationError("port")
-    if any(host == s or host.endswith("." + s) for s in ADDON_SUFFIXES):
-        raise DestinationError("addon")
     # Inspect decoded route separators and labels without rewriting signed URLs.
     route = unquote(parts.path).lower().replace("\\", "/")
-    if ADDON_SEGMENTS.intersection(route.split("/")):
+    if not addon and (any(host == s or host.endswith("." + s) for s in ADDON_SUFFIXES)
+                      or ADDON_SEGMENTS.intersection(route.split("/"))):
         raise DestinationError("addon")
     target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     return Destination(scheme, host, port, target)

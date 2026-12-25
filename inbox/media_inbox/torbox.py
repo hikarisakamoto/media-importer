@@ -12,8 +12,9 @@ from contextlib import contextmanager
 from dataclasses import replace
 from urllib.parse import unquote, urlencode
 
-from . import providers, security
-from .db import Conflict, Duplicate
+from . import addon, providers, security
+from .addon import Unresolved
+from .db import Capacity, Conflict, Duplicate
 from .direct import Direct, Held, Rejected, Retry, request, retry_after
 from .inputs import torbox_source
 from .inventory import VIDEO, sanitise
@@ -85,6 +86,7 @@ class TorBox(Direct):
         # Every download goes through the relay; the engine never sees the provider's link.
         self.relay = relay
         self._listing, self._listed = threading.Lock(), None    # the catalogue kept for CATALOGUE_FOR
+        self._asked = []    # when each request for a pasted link went out, over the last hour
 
     def tick(self):
         if self.api is not None and self.settings.torbox_auth != "disabled":
@@ -106,15 +108,16 @@ class TorBox(Direct):
         if row and float(row[0]) > self.queue.clock():
             raise Held
 
-    def _call(self, jid, account, endpoint, params):
+    def _call(self, jid, account, endpoint, params, form=None):
         self._allowed(jid)
         headers = account.headers()
         if endpoint == "requestdl":
             # The transport takes the key for requestdl only as a query parameter.
             params["token"] = account.api_key.reveal()
             headers = {}
-        target = f"/v1/api/torrents/{endpoint}?" + urlencode(params)
-        status, delay, raw = self.api(target, headers)
+        target = f"/v1/api/torrents/{endpoint}" + ("?" + urlencode(params) if params else "")
+        # Every read is a GET of a target; the one write is a form posted to `createtorrent`.
+        status, delay, raw = self.api(target, headers) if form is None else self.api(target, headers, form)
         if status == 429 or 500 <= status < 600:
             now = self.queue.clock()
             wait = retry_after(delay or "", now)
@@ -214,31 +217,128 @@ class TorBox(Direct):
         self._allowed(None)
         with self._listing:    # requests that arrive together share one provider call
             now = self.queue.clock()
-            if self._listed is None or not 0 <= now - self._listed[0] < CATALOGUE_FOR:
-                self._listed = now, self._list_all(account)
-            return self._listed[1]
+            return self._listing_of(account)[0]
+
+    def _listing_of(self, account):
+        """The kept listing and its private index; call with `_listing` held."""
+        now = self.queue.clock()
+        if self._listed is None or not 0 <= now - self._listed[0] < CATALOGUE_FOR:
+            self._listed = now, self._list_all(account)
+        return self._listed[1]
 
     def _list_all(self, account):
         rows = self._call(None, account, "mylist", {"limit": 50})
         if not isinstance(rows, list) or len(rows) > 50:
             raise Rejected("invalid-response")
-        seen, files = set(), []
+        seen, files, torrents = set(), [], {}
         for row in rows:
             item = row.get("id") if isinstance(row, dict) else None
             if type(item) is not int or not 0 <= item < 2**53 or item in seen:
                 raise Rejected("invalid-response")
             seen.add(item)
-            entries = self._files(row, account, item, catalogue=True)
-            for fid, entry in (entries or {}).items():
-                leaf = unicodedata.normalize("NFC", entry["name"])
-                if not leaf.lower().endswith(tuple(VIDEO)):
-                    continue
-                if (fid >= 2**53 or entry["size"] >= 2**53 or "\\" in leaf
-                        or len(leaf.encode()) > 255 or len(files) >= 1000):
-                    raise Rejected("invalid-response")
-                files.append({"item": item, "file": fid, "size": entry["size"],
-                              "digest": hashlib.sha256(leaf.encode()).hexdigest()})
-        return {"files": files, "limited": len(rows) == 50}
+            videos = self._videos(self._files(row, account, item, catalogue=True))
+            if len(files) + len(videos or ()) > 1000:
+                raise Rejected("invalid-response")
+            files += [{"item": item, "file": video["file"], "size": video["size"], "digest": video["digest"]}
+                      for video in videos or ()]
+            # The item's info hash finds it for a pasted link. It never leaves this process; an
+            # item without a well-formed one is found by its number alone, and the first item
+            # listed keeps a hash that two items share.
+            infohash = row.get("hash")
+            if isinstance(infohash, str) and addon.HASH.fullmatch(infohash):
+                torrents.setdefault(infohash.lower(), (item, videos))
+        return {"files": files, "limited": len(rows) == 50}, torrents
+
+    @staticmethod
+    def _videos(entries):
+        """The video files of one item's listing, by name digest and episode; None for no listing."""
+        if entries is None:
+            return None
+        videos = []
+        for fid, entry in entries.items():
+            leaf = unicodedata.normalize("NFC", entry["name"])
+            if not leaf.lower().endswith(tuple(VIDEO)):
+                continue
+            if fid >= 2**53 or entry["size"] >= 2**53 or "\\" in leaf or len(leaf.encode()) > 255:
+                raise Rejected("invalid-response")
+            videos.append({"file": fid, "size": entry["size"], "digest": addon.digest(leaf),
+                           "episode": addon.episode(leaf)})
+        return videos
+
+    def _budget(self):
+        """One more request on behalf of a pasted link: to its host, or to add its torrent at the
+        provider. All callers together get as many an hour as one caller may submit."""
+        now = self.queue.clock()
+        with self._listing:
+            self._asked = [at for at in self._asked if 0 <= now - at < 3600]
+            if len(self._asked) >= self.settings.submissions_per_hour:
+                raise Capacity("rate-limit")
+            self._asked.append(now)
+
+    def locate(self, link=None, hint=None):
+        """The provider item, and its file when that is certain, that a pasted add-on link stands for.
+
+        `hint` is what a client read from the link on its own device; without one the link is read
+        here, and when the link itself names no torrent its host is asked once (`addon.ask`). The
+        torrent is looked up by its info hash among the newest items of the account; one that is
+        not there is added at the provider only if the provider already holds it. The file is the
+        one the link names, else the one with the link's season and episode, else the item's only
+        video; with none of these the answer is the item alone and the owner picks the file.
+        Neither the link nor the hash is stored or logged."""
+        account = self._account()
+        self._allowed(None)
+        if hint is None:
+            hint = addon.read(link)
+        if hint is None:
+            self._budget()
+            try:
+                hint = addon.read(addon.ask(link, self.inputs.policy, self._gated, self.send))
+            except Rejected:
+                raise Unresolved("link-unreadable") from None
+            except (OSError, http.client.HTTPException):
+                raise Unresolved("link-unreachable") from None
+        if hint is None:
+            raise Unresolved("link-unreadable")
+        with self._listing:
+            found = self._listing_of(account)[1].get(hint.hash)
+        if found is None:
+            found = self._create(account, hint.hash)
+        item, videos = found
+        return item, self._choice(videos or (), hint)
+
+    def _gated(self, host, port):
+        if self.driver.gate(None, 0) is not True:
+            raise Held
+        return self.dns(host, port)
+
+    def _create(self, account, infohash):
+        """Add a torrent the provider already holds to the account; nothing is added otherwise."""
+        self._budget()
+        try:
+            data = self._call(None, account, "createtorrent", {},
+                              {"magnet": f"magnet:?xt=urn:btih:{infohash}", "add_only_if_cached": "true"})
+        except Rejected as refusal:
+            if refusal.args[:1] == ("object-missing",):  # 404: the provider does not hold it
+                raise Unresolved("not-cached") from None
+            raise
+        item = data.get("torrent_id") if isinstance(data, dict) else None
+        if type(item) is not int or not 0 < item < 2**53:
+            raise Rejected("invalid-response")
+        with self._listing:
+            self._listed = None  # the next listing shows the new item
+        # Its files, when the provider lists them at once; otherwise the job waits for the item.
+        return item, self._videos(self._files(self._call(None, account, "myitem", {"id": item}),
+                                              account, item, catalogue=True))
+
+    @staticmethod
+    def _choice(videos, hint):
+        for wanted in (lambda video: hint.name is not None and video["digest"] == hint.name,
+                       lambda video: hint.episode is not None and video["episode"] == hint.episode,
+                       lambda video: len(videos) == 1):
+            chosen = [video["file"] for video in videos if wanted(video)]
+            if len(chosen) == 1:
+                return chosen[0]
+        return None
 
     def choices(self, jid):
         job = self.queue.get(jid)

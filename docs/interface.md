@@ -89,6 +89,9 @@ carries any part of the link. One plain sentence per code, for a page or a clien
 | `unsupported-source` | The link is a stream, a playlist, a provider page or has a `#` part, not a plain file link. |
 | `invalid-selection` | The provider item or file number is out of range. |
 | `provider-disabled` | Provider items are not accepted because the provider is not enabled on this inbox. |
+| `link-unreadable` | The inbox could not read which torrent this add-on link plays: neither the link nor the address its host redirects to names one. |
+| `link-unreachable` | The add-on link's host did not answer. Try again later. |
+| `not-cached` | The torrent is not among the newest items of the provider account and the provider does not hold it, so nothing was added. |
 
 ## Health
 
@@ -246,6 +249,23 @@ Any signed-in caller. Queues one source. The body is one of:
   of the form `torbox:<item>/<file>` or the provider's dashboard link to an item is read the same way.
   Accepted only when the provider is enabled (`422` otherwise). Only torrent items are accepted: the
   source may carry `"kind":"torrent"`, and any other `kind` is refused with `422`.
+- `{"url":"https://…"}` that is a stream add-on's playback link, when the provider is enabled: the inbox
+  reads which torrent the link plays, finds that torrent in the provider account or adds it there if the
+  provider already holds it, and queues the provider item, with the file when the link settles it
+  ([architecture.md](architecture.md#the-two-fetch-paths), "A pasted add-on link"). The link is not
+  stored. Without the provider such a link is refused as `addon`.
+- `{"source":{"type":"torbox","hash":"<40 hex digits>"}}`: the same, for a client that read the link
+  itself and sends the torrent's info hash instead of the link. Optional beside `hash`: `name`, the
+  SHA-256 (64 lower-case hex digits) of the file's name, and `season` (0 to 99) with `episode` (1 to
+  999), always both. Nothing else may accompany `hash`.
+
+The last two forms ask the provider, and the first of them may ask the link's host, before they answer.
+Besides the replies below they can answer `422 {"error":"<code>"}` with a provider code
+(`provider-denied`, `invalid-response`, `object-missing`, `provider-unavailable`),
+`429 {"error":"provider-backoff","retry_after":<seconds>}`, `429 {"error":"rate-limit"}` when the hourly
+number of such requests is used up (`SUBMISSIONS_PER_HOUR`, over all callers), and `503` without a valid
+egress proof. A job queued without a file waits in `pending-selection` for the owner
+(`POST /api/v1/torbox/files`, then `select`).
 
 Optional fields: `category` (`movie`, `series`, `anime`, `documentary`, `video` or `auto`, the default) and
 `title` (up to 200 printable characters, no `://`). Any other field, `auth_profile` included, is refused

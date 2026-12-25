@@ -6,7 +6,7 @@ two shims:
 
 * `curl`: a stub. It records its argv and environment, the command line of every process in the
   client's session and what it read from `@file` references (headers, body), then answers from the
-  test's plan: body, and the `-w` format with `%{http_code}` filled in. It honours `-f`,
+  test's plan: body, and the `-w` format with `%{http_code}` and `%{redirect_url}` filled in. It honours `-f`,
   `--fail-with-body`, `-o`, `--proto =https` and an unreadable `--cacert` the way curl does.
 * `jq`: records the same facts, then runs the real jq.
 
@@ -220,6 +220,7 @@ else:
         out.write(shown)
 written = request["options"].get("write-out", "")
 for old, new in (("%%{http_code}", "%%03d" %% code), ("%%{response_code}", "%%03d" %% code),
+                 ("%%{redirect_url}", answer.get("redirect", "")),
                  ("\\n", "\n"), ("\\r", "\r"), ("\\t", "\t")):
     written = written.replace(old, new)
 sys.stdout.write(written)
@@ -252,8 +253,10 @@ class Harness(unittest.TestCase):
             "MEDIA_INBOX_TOKEN_FILE": str(self.token), "MEDIA_TEST_STATE": str(self.base / "state"),
             "MEDIA_TEST_JQ": JQ}
 
-    def run_client(self, *argv, plan=(), stdin=None, hidden=(), **environment):
-        """Run `argv[0]` (media or a short name) with the answers in plan; return what happened."""
+    def run_client(self, *argv, plan=(), stdin=None, hidden=(), asked=(), **environment):
+        """Run `argv[0]` (media or a short name) with the answers in plan; return what happened.
+
+        `asked` holds the links whose own host the client may ask; every other request goes to the inbox."""
         state = self.base / "state"
         (state / "log").unlink(missing_ok=True)
         def answer(item):
@@ -288,6 +291,14 @@ class Harness(unittest.TestCase):
                 self.assertFalse(any(secret in value for value in call["environ"].values()),
                                  f"in the environment of {where}")
         for call in result.sent:
+            if call["url"] in asked:
+                # The one request that does not go to the inbox: a playback link's own host, asked where
+                # it redirects to. It carries no credential, follows nothing and takes https alone.
+                self.assertEqual((call["method"], call["headers"], call["body"]), ("GET", [], None))
+                self.assertEqual(call["options"].get("proto"), "=https")
+                self.assertFalse({"location", "insecure"} & set(call["flags"]))
+                self.assertFalse(any(call["url"] in argument for argument in call["argv"]))
+                continue
             self.assertTrue(call["url"].startswith(API + "/"), call["url"])
             self.assertNotIn("insecure", call["flags"])
             self.assertEqual([(header, source) for header, source in zip(call["headers"], call["header_sources"])
@@ -379,6 +390,7 @@ class Contract(Harness):
             self.assertIn(API + "/torbox/matches", lookup["argv"])
             self.assertFalse(lookup["body"])
             self.assertEqual(json.loads(submit["body"]), {"url": "torbox:42/0", "category": "auto"})
+        # No single match: the client goes on to ask the link's host, which this plan does not answer.
         for rows in ([], [row, dict(row, item=43)], [dict(row, file=None)]):
             result = self.run_client("mimport", stdin=link, plan=[(200, {"files": rows})])
             self.assertNotEqual(result.code, 0)
@@ -387,6 +399,65 @@ class Contract(Harness):
             result = self.run_client("mimport", stdin=invalid)
             self.assertNotEqual(result.code, 0)
             self.assertFalse(result.sent)
+
+    @unittest.skipUnless(shutil.which("node"), "stream checks need Node.js")
+    def test_mimport_reads_the_torrent_on_this_machine(self):
+        infohash = "0123456789abcdef0123456789abcdef01234567"
+        digest = hashlib.sha256(b"Show.S01E03.mkv").hexdigest()
+        opaque = "https://aiostreams.elfhosted.com/playback/private-canary/opaque-chunk?name=Show"
+        where = (f"https://comet.invalid/settings-canary/playback/{infohash.upper()}/0/8/1/3"
+                 "?torrent_name=Show.S01E03.mkv&name=Show")
+        queued = (201, {"id": JOB, "state": "queued"})
+        hidden = ("private-canary", "settings-canary")
+        full = {"type": "torbox", "kind": "torrent", "hash": infohash, "name": digest, "season": 1, "episode": 3}
+
+        # A link that names no torrent: its host is asked once, and the inbox gets what the answer says.
+        for args in ((), (opaque,)):
+            result = self.run_client("mimport", *args, stdin=None if args else opaque + "\n", asked=(opaque,),
+                                     plan=[{"code": 302, "redirect": where}, queued],
+                                     hidden=hidden[1:] if args else hidden)
+            self.assertEqual((result.code, result.out), (0, f"queued {JOB}\n"), result.err)
+            ask, submit = result.sent
+            self.assertEqual(ask["url"], opaque)
+            self.assertEqual(json.loads(submit["body"]), {"source": full, "category": "auto"})
+            for text in (result.text, submit["body"], str(submit["argv"])):
+                for secret in (*hidden, "Show.S01E03", "comet.invalid", "aiostreams"):
+                    self.assertNotIn(secret, text)
+
+        # A link that holds the hash itself: nothing is asked. A film has neither name nor numbers.
+        film = f"https://comet.invalid/settings-canary/playback/{infohash}/0/n/n/n?torrent_name=Some+Film&name=Film"
+        result = self.run_client("mimport", stdin=film + "\n", plan=[queued], hidden=hidden)
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(self.one(result, "POST", "/jobs"),
+                         {"source": {"type": "torbox", "kind": "torrent", "hash": infohash}, "category": "auto"})
+
+        # A link with a file name that matches nothing in the list is read the same way.
+        named = "https://aiostreams.elfhosted.com/playback/private-canary/elfmagic/Show.S01E03.mkv"
+        result = self.run_client("mimport", stdin=named + "\n", asked=(named,), hidden=hidden,
+                                 plan=[(200, {"files": [], "limited": False}), {"code": 302, "redirect": where}, queued])
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual([call["url"] for call in result.sent], [API + "/torbox/matches", named, API + "/jobs"])
+        self.assertEqual(json.loads(result.sent[2]["body"])["source"], full)
+
+        # No redirect, a redirect that names no torrent, or no answer: nothing reaches the inbox.
+        for answer in ({"code": 200}, {"code": 302, "redirect": "https://files.invalid/dld/abc?token=canary-token"},
+                       {"code": 302, "redirect": where.replace(infohash.upper(), infohash[:39])}, {"exit": 6}):
+            result = self.run_client("mimport", stdin=opaque + "\n", asked=(opaque,), plan=[answer],
+                                     hidden=(*hidden, "canary-token"))
+            self.assertEqual(result.code, 2, result.text)
+            self.assertIn("nothing sent", result.err)
+            self.assertEqual([call["url"] for call in result.sent], [opaque])
+        # Only an https playback link is asked: any other link without a hash ends before a request.
+        for link in (opaque.replace("https:", "http:"), opaque.replace("/playback/", "/stream/"),
+                     opaque.replace("//", "//user@"), opaque.replace("opaque", 'opa"que')):
+            result = self.run_client("mimport", stdin=link + "\n", asked=(link,), plan=[{"code": 302, "redirect": where}])
+            self.assertEqual((result.code, result.sent), (2, []), result.text)
+
+        # The inbox's refusal is shown as its sentence.
+        result = self.run_client("mimport", stdin=film + "\n", hidden=hidden,
+                                 plan=[(422, {"error": "unsupported", "reason": "not-cached"})])
+        self.assertEqual(result.code, 6)
+        self.assertIn("nothing was added", result.err)
 
     @unittest.skipUnless(shutil.which("node"), "stream checks need Node.js")
     def test_stream_check_then_separate_confirmation(self):

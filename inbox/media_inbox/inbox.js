@@ -92,6 +92,9 @@ const REFUSALS = {
   "credentials": "Links with a user name or password are not accepted.",
   "addon": "This is a streaming add-on or playback link, not a file. In Stremio, use Copy video download link.",
   "provider-disabled": "TorBox items are not accepted on this inbox. Use a direct file link.",
+  "link-unreadable": "The inbox could not read which torrent this link plays. Copy the link again in Stremio, or enter the TorBox IDs.",
+  "link-unreachable": "The link's add-on did not answer. Try again in a moment.",
+  "not-cached": "This torrent is not in your TorBox list and TorBox does not have it ready, so nothing was added. Add it in TorBox first.",
   "address": "The link points to a private address. Use a public link.",
   "dns": "The link's host name could not be found. Check the link.",
   "redirect": "The link redirects somewhere the inbox does not follow.",
@@ -287,27 +290,29 @@ bind($("submit"), "submit", async () => {
     tell("Nothing sent. Check the selected file.");
     return;
   }
-  if (kind === "direct" && /^https:\/\/aiostreams\.elfhosted\.com\/playback\//i.test(text)) {
+  let url, path;
+  try { url = new URL(text); path = decodeURIComponent(url.pathname).replaceAll("\\", "/"); } catch {}
+  const plain = path && url.protocol === "https:" && !url.username && !url.password && !url.hash && !/[\s\\]/.test(text);
+  // A stream add-on's link: its host, or a playback or resolve address on any host.
+  const addon = plain && (/(^|\.)(elfhosted\.com|stremio\.com|strem\.fun)\.?$/i.test(url.hostname) ||
+    /\/(playback|resolve)(\/|$)/i.test(path));
+  if (kind === "direct" && addon && matching) {
     const version = sourceVersion;
     $("paste").value = "";
-    if (!matching) throw new Failure("TorBox matching is not enabled yet.");
+    // First on this device: a link that carries its file name is matched without leaving the page.
     const digest = await globalThis.streamFilenameDigest(text);
-    if (version !== sourceVersion) return;
-    if (!digest) throw new Failure("No filename found. Use Copy video download link in Stremio.");
-    const page = await api("torbox/matches", null);
+    const page = digest ? await api("torbox/matches", null) : {files: []};
     if (version !== sourceVersion) return;
     const matches = page.files.filter(row => row.digest === digest);
-    if (!matches.length) throw new Failure("No exact match in the latest 50 TorBox items. Check that it’s ready or use the item and file IDs.");
-    if (matches.length !== 1)
-      throw new Failure("Can't verify a unique file. Ask the owner to check the TorBox selection.");
-    const {item, file} = matches[0];
-    data.source = {type:"torbox", kind:"torrent", item, file};
+    if (matches.length === 1) {
+      const {item, file} = matches[0];
+      data.source = {type:"torbox", kind:"torrent", item, file};
+    } else {
+      // Otherwise the inbox reads which torrent the link plays and finds it in TorBox.
+      data.url = text;
+    }
   } else if (kind === "direct") {
-    let url, path;
-    try { url = new URL(text); path = decodeURIComponent(url.pathname).replaceAll("\\", "/"); } catch {}
-    if (!path || url.protocol !== "https:" || url.username || url.password || url.hash ||
-        /[\s\\]/.test(text) || /(^|\.)(elfhosted\.com|stremio\.com|strem\.fun)\.?$/i.test(url.hostname) ||
-        /\/(stream|streams|stremio|play|playback|resolve|requestdl)(\/|$)/i.test(path))
+    if (!plain || addon || /\/(stream|streams|stremio|play|requestdl)(\/|$)/i.test(path))
       throw new Failure("Use a direct HTTPS file link or enter TorBox IDs.");
     data.url = text;
   } else {

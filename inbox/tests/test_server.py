@@ -247,10 +247,117 @@ class JobTests(unittest.TestCase):
         adapter.choices.return_value = {"files": []}
         self.assertEqual(send("files", {"job_id": "job"}, self.owner)[0], 200)
         self.assertEqual(send("select", {"job_id": "job", "source": {}}, self.owner)[0], 202)
-        # The provider items are never created or looked up from here: no such route.
+        # No route of its own creates or looks up a provider item: a submitted link alone does.
         for path, data in (("lookup", value), ("create", {**value, "confirm": "fixture"})):
             self.assertEqual(send(path, data, self.owner), (400, {"error": "bad-request"}))
         self.assertEqual([call[0] for call in adapter.mock_calls], ["catalogue", "choices", "select"])
+
+    def test_an_addon_link_is_queued_as_the_provider_item_it_plays(self):
+        adapter = self.api.torbox = Mock()
+        adapter.locate.return_value = (42, 5)
+        self.api.resolve = Mock(side_effect=AssertionError)  # never vetted as a file link
+        link = "https://aio.example.org/playback/opaque-canary/second?name=Show-canary"
+        status, result = self.post(dict(url=link, category="series"))
+        self.assertEqual(status, 201)
+        adapter.locate.assert_called_once_with(link)
+        job = self.queue.get(result["id"])
+        self.assertEqual((job["provider"], json.loads(job["resource_ref"]), job["secret_ref"]),
+                         ("torbox", {"item": 42, "file": 5}, None))
+        self.assertEqual(job["input_sha256"], hashlib.sha256(b"torbox:42:5").hexdigest())
+        self.assertEqual(self.post({"url": "torbox:42/5"}), (409, {"duplicate_of": result["id"]}))
+        self.assertEqual(self.post(dict(url=link)), (409, {"duplicate_of": result["id"]}))
+        # An item whose file is not certain is queued alone; the owner picks the file.
+        for item, other in ((43, "https://comet.elfhosted.com/settings-canary/playback/" + "a" * 40 + "/0/1/n/n?name=x"),
+                            (44, "https://addon.example.net/key-canary/resolve/torbox/" + "b" * 40 + "/null/0/file.mkv")):
+            adapter.locate.return_value = (item, None)
+            status, result = self.post(dict(url=other))
+            self.assertEqual(status, 201)
+            self.assertEqual(json.loads(self.queue.get(result["id"])["resource_ref"]), {"item": item})
+        # Nothing of a link is kept: the database holds numbers only.
+        with self.queue._connection() as db:
+            stored = "\n".join(db.iterdump()).lower()
+        for part in ("canary", "aio.example.org", "elfhosted", "playback", "resolve", "a" * 40, "b" * 40):
+            self.assertNotIn(part, stored)
+
+    def test_an_addon_link_that_cannot_be_queued_names_its_reason(self):
+        from media_inbox.addon import Unresolved
+        from media_inbox.db import Capacity
+        from media_inbox.direct import Held, Rejected, Retry
+        from media_inbox.security import DestinationError
+        adapter = self.api.torbox = Mock()
+        link = "https://aio.example.org/playback/opaque-canary"
+        refusal = lambda reason: (422, {"error": "unsupported", "reason": reason})
+        for fault, expected in ((Unresolved("link-unreadable"), refusal("link-unreadable")),
+                                (Unresolved("link-unreachable"), refusal("link-unreachable")),
+                                (Unresolved("not-cached"), refusal("not-cached")),
+                                (Unresolved("opaque-canary"), refusal("invalid-input")),
+                                (DestinationError("address"), refusal("address")),
+                                (DestinationError("dns"), refusal("dns")),
+                                (Rejected("provider-denied"), (422, {"error": "provider-denied"})),
+                                (Rejected("invalid-response"), (422, {"error": "invalid-response"})),
+                                (Retry(30), (429, {"error": "provider-backoff", "retry_after": 30})),
+                                (Capacity("rate-limit"), (429, {"error": "rate-limit"})),
+                                (Held(), (503, {"error": "unavailable"})),
+                                (OSError("opaque-canary"), (503, {"error": "unavailable"}))):
+            with self.subTest(fault=repr(fault)):
+                adapter.locate.side_effect = fault
+                self.assertEqual(self.post(dict(url=link)), expected)
+        self.assertEqual(self.queue.pending(), [])
+        # Only an add-on link is read this way: any other refused link keeps its own reason.
+        adapter.reset_mock()
+        for url, reason in (("http://aio.example.org/playback/opaque-canary", "scheme"),
+                            ("https://user:pw@aio.example.org/playback/opaque-canary", "credentials"),
+                            ("https://aio.localhost/playback/opaque-canary", "host"),
+                            ("https://aio.example.org:8080/playback/opaque-canary", "port"),
+                            ("https://files.example.org/stream/opaque-canary.mkv", "unsupported-source")):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.post(dict(url=url)), refusal(reason))
+        adapter.locate.assert_not_called()
+        # Without the provider the link stays what it was: refused as an add-on link, and never read.
+        self.api.providers = Providers(None)
+        self.assertEqual(self.post(dict(url=link)), refusal("provider-disabled"))
+        self.api.torbox = None
+        self.assertEqual(self.post(dict(url=link)), refusal("addon"))
+        adapter.locate.assert_not_called()
+
+    def test_a_torrent_a_client_read_from_a_link_is_queued_by_its_hash(self):
+        from media_inbox.addon import Hint
+        adapter = self.api.torbox = Mock()
+        adapter.locate.return_value = (42, 5)
+        infohash, name = "0123456789abcdef0123456789abcdef01234567", "c" * 64
+        source = dict(type="torbox", kind="torrent", hash=infohash.upper(), name=name, season=1, episode=3)
+        status, result = self.post(dict(source=source))
+        self.assertEqual(status, 201)
+        adapter.locate.assert_called_once_with(hint=Hint(infohash, name, (1, 3)))
+        self.assertEqual(json.loads(self.queue.get(result["id"])["resource_ref"]), {"item": 42, "file": 5})
+        for fields, hint in ((dict(hash=infohash), Hint(infohash)),
+                             (dict(hash=infohash, name=name), Hint(infohash, name)),
+                             (dict(hash=infohash, season=0, episode=999), Hint(infohash, None, (0, 999)))):
+            adapter.locate.reset_mock()
+            self.assertEqual(self.post(dict(source=dict(type="torbox", **fields))),
+                             (409, {"duplicate_of": result["id"]}))
+            adapter.locate.assert_called_once_with(hint=hint)
+        with self.queue._connection() as db:
+            stored = "\n".join(db.iterdump()).lower()
+        self.assertFalse(infohash in stored or name in stored)
+        adapter.locate.reset_mock()
+        good = dict(type="torbox", hash=infohash)
+        for bad in (dict(good, hash=infohash[:39]), dict(good, hash=infohash + "0"), dict(good, hash="g" * 40),
+                    dict(good, hash=None), dict(good, hash=[infohash]), dict(good, hash=int(infohash, 16)),
+                    dict(good, name="C" * 64), dict(good, name="c" * 63), dict(good, name=None),
+                    dict(good, season=1), dict(good, episode=3), dict(good, season=True, episode=3),
+                    dict(good, season="1", episode="3"), dict(good, season=1.0, episode=3),
+                    dict(good, season=-1, episode=3), dict(good, season=100, episode=3),
+                    dict(good, season=1, episode=0), dict(good, season=1, episode=1000),
+                    dict(good, item=42), dict(good, file=5), dict(good, item=42, file=5), dict(good, link="x"),
+                    dict(good, kind="webdl"), dict(good, type="other"), dict(hash=infohash)):
+            with self.subTest(source=str(bad)[:70]):
+                self.assertEqual(self.post(dict(source=bad)), (422, {"error": "unsupported", "reason": "invalid-input"}))
+        adapter.locate.assert_not_called()
+        self.api.torbox = None
+        self.assertEqual(self.post(dict(source=good)), (422, {"error": "unsupported", "reason": "provider-disabled"}))
+        self.api.providers = Providers(None)
+        self.assertEqual(self.post(dict(source=good)), (422, {"error": "unsupported", "reason": "provider-disabled"}))
 
     def test_submit_race_history_and_controls(self):
         data = dict(url=URL, title="CANARY", category="movie")

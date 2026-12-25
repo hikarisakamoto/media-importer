@@ -1,0 +1,251 @@
+{
+ "about": "Cases for the two readers of a stream add-on's playback link or of the address its host redirects to: media_inbox.addon.read (the inbox) and streamTorrent in stream.js (the clients). `expect` is the reader's answer in the clients' form, the empty string for none; `asks` is whether the text is a link whose host may be asked once where it redirects to (an https link with a playback path segment). Every host, hash and name is made up.",
+ "vectors": [
+  {
+   "note": "a playback address with the hash, the file name and the episode",
+   "text": "https://comet.example.org/cfg/playback/0123456789abcdef0123456789abcdef01234567/0/8/1/3?torrent_name=Show.S01E03.1080p.WEB.h264-GROUP.mkv&name=Show&media_id=tt1&media_type=series",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567 name 61963d63e97acca87a94a846caec09de6cf0c96339ebfd8e2420cede17b83283 episode 1 3",
+   "asks": true
+  },
+  {
+   "note": "a film: no file name, no numbers; the hash in upper case",
+   "text": "https://comet.example.org/cfg/playback/0123456789ABCDEF0123456789ABCDEF01234567/0/n/n/n?torrent_name=Some+Film+2019&name=Some+Film",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": true
+  },
+  {
+   "note": "the episode as one path segment",
+   "text": "https://other.example.net/settings/play/0123456789abcdef0123456789abcdef01234567/tb/s1e5?selection=1.5abcd0.9.1234567890123456789",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567 episode 1 5",
+   "asks": false
+  },
+  {
+   "note": "upper case and leading zeros",
+   "text": "https://other.example.net/settings/play/0123456789abcdef0123456789abcdef01234567/tb/S01E05",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567 episode 1 5",
+   "asks": false
+  },
+  {
+   "note": "a relative redirect address",
+   "text": "/cfg/playback/0123456789abcdef0123456789abcdef01234567/0/8/1/3?torrent_name=Show.S01E03.1080p.WEB.h264-GROUP.mkv",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567 name 61963d63e97acca87a94a846caec09de6cf0c96339ebfd8e2420cede17b83283 episode 1 3",
+   "asks": false
+  },
+  {
+   "note": "the file name as the last path segment",
+   "text": "https://t.example.org/resolve/torbox/key/0123456789abcdef0123456789abcdef01234567/null/4/Show.S01E03.mkv",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567 name ba7ca38303886aaf6e0a0f32f1cfde968b235a1963b0f21dda0434e9cb53e942",
+   "asks": false
+  },
+  {
+   "note": "an escaped name",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567/Caf%C3%A9.mkv",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567 name d4649097fe0b87ff56de7849ac29bf1adbe4a3f5c6e70a01f333010501a39b86",
+   "asks": false
+  },
+  {
+   "note": "a name brought to NFC",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567/Cafe%CC%81.mkv",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567 name d4649097fe0b87ff56de7849ac29bf1adbe4a3f5c6e70a01f333010501a39b86",
+   "asks": false
+  },
+  {
+   "note": "two names: none is used",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567?a=One.mkv&b=Two.mkv",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": false
+  },
+  {
+   "note": "the same name twice",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567?a=One.mkv&b=One.mkv",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567 name 6b25f7a64a1c1f11d4288785f40462e6761a8930342c2d45d89637f5634025c4",
+   "asks": false
+  },
+  {
+   "note": "a name with a separator is not a file name",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567?a=dir%2FOne.mkv",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": false
+  },
+  {
+   "note": "an extension alone is not a file name",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567?a=.mkv",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": false
+  },
+  {
+   "note": "two episodes: none is used",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567/s1e5/s1e6",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": false
+  },
+  {
+   "note": "episode 0 is not an episode",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567/s1e0",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": false
+  },
+  {
+   "note": "a season of three digits is not read",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567/s100e1",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": false
+  },
+  {
+   "note": "six parts after playback: not that shape",
+   "text": "https://t.example.org/playback/0123456789abcdef0123456789abcdef01234567/0/8/1/3/extra",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": true
+  },
+  {
+   "note": "the same hash twice",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567/y/0123456789ABCDEF0123456789ABCDEF01234567",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": false
+  },
+  {
+   "note": "two hashes that differ",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567/y/89abcdef0123456789abcdef0123456789abcdef",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "39 hex digits",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef0123456",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "a hash in the query is not read",
+   "text": "https://t.example.org/x?hash=0123456789abcdef0123456789abcdef01234567",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "an escaped digit in the hash segment",
+   "text": "https://t.example.org/x/%30123456789abcdef0123456789abcdef01234567",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": false
+  },
+  {
+   "note": "an escape that is not UTF-8",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567?a=%ff.mkv",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "a path escape that is not UTF-8",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567/%ff",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "a percent sign that starts no escape stays",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567?a=%zz.mkv",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567 name 6fb4d3a665c0c1662f19094ebecd5f4c318d5a58525e41e9548206cc98c0ea1e",
+   "asks": false
+  },
+  {
+   "note": "plus is a space; blank fields are skipped",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567?a&b=&c=Film+One.mkv",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567 name e15355be7382ac154eae870649a0806daf45f38b4606bdc21ec7fc3425aef966",
+   "asks": false
+  },
+  {
+   "note": "the fragment is not read",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567#/89abcdef0123456789abcdef0123456789abcdef",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": false
+  },
+  {
+   "note": "a playback link that names no torrent: its host may be asked",
+   "text": "https://aio.example.org/playback/opaque-chunk/another-chunk?name=Show",
+   "expect": "",
+   "asks": true
+  },
+  {
+   "note": "the route name in any case",
+   "text": "https://aio.example.org/PlayBack/opaque",
+   "expect": "",
+   "asks": true
+  },
+  {
+   "note": "the route name escaped",
+   "text": "https://aio.example.org/play%62ack/opaque",
+   "expect": "",
+   "asks": true
+  },
+  {
+   "note": "plain http is never asked",
+   "text": "http://aio.example.org/playback/opaque",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "a link with a user name is never asked",
+   "text": "https://user@aio.example.org/playback/opaque",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "not a playback route",
+   "text": "https://aio.example.org/stream/opaque",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "another scheme",
+   "text": "ftp://t.example.org/x/0123456789abcdef0123456789abcdef01234567",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "no scheme",
+   "text": "//t.example.org/x/0123456789abcdef0123456789abcdef01234567",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "an address literal",
+   "text": "https://[2001:db8::1]/x/0123456789abcdef0123456789abcdef01234567",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "neither an address nor a path",
+   "text": "x/0123456789abcdef0123456789abcdef01234567",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "a space",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567 ",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "a character outside ASCII",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567?n=Caf\u00e9.mkv",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "empty",
+   "text": "",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "more than 32 query fields",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567?k0=v&k1=v&k2=v&k3=v&k4=v&k5=v&k6=v&k7=v&k8=v&k9=v&k10=v&k11=v&k12=v&k13=v&k14=v&k15=v&k16=v&k17=v&k18=v&k19=v&k20=v&k21=v&k22=v&k23=v&k24=v&k25=v&k26=v&k27=v&k28=v&k29=v&k30=v&k31=v&k32=v",
+   "expect": "",
+   "asks": false
+  },
+  {
+   "note": "32 query fields",
+   "text": "https://t.example.org/x/0123456789abcdef0123456789abcdef01234567?k0=v&k1=v&k2=v&k3=v&k4=v&k5=v&k6=v&k7=v&k8=v&k9=v&k10=v&k11=v&k12=v&k13=v&k14=v&k15=v&k16=v&k17=v&k18=v&k19=v&k20=v&k21=v&k22=v&k23=v&k24=v&k25=v&k26=v&k27=v&k28=v&k29=v&k30=v&k31=v",
+   "expect": "hash 0123456789abcdef0123456789abcdef01234567",
+   "asks": false
+  }
+ ]
+}
