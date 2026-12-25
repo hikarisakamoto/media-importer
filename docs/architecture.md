@@ -190,6 +190,12 @@ The probe must find a validator for the file, or nothing is fetched:
   makes from the length and the date (`"lm-<40 hex digits>"`), which the relay sends as the `ETag` of its
   own replies, so the engine's check stays in force and the engine options do not change.
 
+A reply of the file server must carry the object's own bytes: one with a `Transfer-Encoding` or a
+`Content-Encoding` is refused, by the probe and by the relay. The one exception is a single
+`Content-Encoding: identity`, which names no coding and which one of the provider's file hosts sends. The
+engine never sees it, because the relay writes its own reply headers. A direct link gets no such exception:
+the engine fetches it itself and refuses the field whatever it says.
+
 A date says when an object last changed, not what it holds. So before a dated download starts, the inbox
 reads the first and the last 64 KiB of the object and compares them with the OpenSubtitles hash the
 provider lists for that file (the length plus two 64-bit sums over those windows). If they differ the job

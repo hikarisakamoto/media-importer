@@ -15,11 +15,11 @@ from urllib.parse import unquote, urlencode
 from . import addon, providers, security
 from .addon import Unresolved
 from .db import Capacity, Conflict, Duplicate
-from .direct import Direct, Held, Rejected, Retry, request, retry_after
+from .direct import Direct, Held, Probe, Rejected, Retry, request, retry_after
 from .inputs import torbox_source
 from .inventory import VIDEO, sanitise
 from .limits import Limits
-from .relay import surrogate
+from .relay import plain, surrogate
 
 RELAY_STREAMS = 4  # relay.Relay.slots: upstream streams the relay serves at once, over every transfer
 CATALOGUE_FOR = 30  # seconds one provider listing answers catalogue requests
@@ -61,7 +61,7 @@ def window(source, start, length, total, modified):
             if reply.status in {401, 403, 404, 408, 410, 429} or 500 <= reply.status < 600:
                 raise Retry(0)
             fields = reply.headers
-            if (reply.status != 206 or "Transfer-Encoding" in fields or "Content-Encoding" in fields
+            if (reply.status != 206 or not plain(fields)
                     or fields.get_all("Content-Range") != [f"bytes {start}-{last}/{total}"]
                     or fields.get_all("Content-Length") != [str(length)]
                     or fields.get_all("Last-Modified") != [modified]):
@@ -444,6 +444,11 @@ class TorBox(Direct):
             if response.status in {401, 403, 404, 410}:
                 raise Retry(0)
             _safe(response.headers.get("etag", ""), key)
+            if response.headers.get("content-encoding", "").lower() == "identity":
+                # No coding at all, as `relay.plain` says. Dropped here and nowhere else: a direct link
+                # is fetched by the engine itself, which refuses every Content-Encoding.
+                kept = {name: value for name, value in response.headers.items() if name != "content-encoding"}
+                response = Probe(response.status, kept)
             return response
 
         probe = Direct(self.inputs, self.driver, resolve=self.dns, send=guarded)

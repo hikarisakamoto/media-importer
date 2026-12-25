@@ -295,6 +295,46 @@ class Fixture(unittest.TestCase):
         self.assertEqual(self.q.get(self.jid)["last_error_code"], "invalid-response")
         self.relay.issue.assert_not_called()
 
+    # -- a file server that names the identity coding ------------------------------------------
+
+    def coded(self, coding, methods=("HEAD", "GET")):
+        """Every probe reply of `methods` carries this Content-Encoding."""
+        def reply(method, source, headers):
+            answer = self.probe(method, source, headers)
+            if method not in methods:
+                return answer
+            return Probe(answer.status, answer.headers | {"content-encoding": coding})
+        self.send.side_effect = reply
+
+    def test_the_identity_coding_is_no_coding(self):
+        for coding, methods in (("identity", ("GET",)), ("identity", ("HEAD", "GET")), ("Identity", ("GET",)),
+                                ("IDENTITY", ("HEAD",))):
+            for dated in (True, False):
+                with self.subTest(coding=coding, methods=methods, dated=dated):
+                    self.setUp()
+                    if dated:
+                        self.undated(BIG, oshash(BYTES))
+                    self.coded(coding, methods)
+                    self.assertEqual(self.logged(), "")
+                    self.assertEqual(self.q.get(self.jid)["state"], "downloading")
+                    self.relay.issue.assert_called_once()
+                    options = self.rpc.call.call_args.args[2]
+                    self.assertNotIn("identity", repr(options).lower())    # nothing of it reaches the engine
+
+    def test_any_other_coding_is_still_refused(self):
+        for coding in ("gzip", "br", "deflate", "identity, gzip", "gzip, identity", "identity, identity",
+                       "identity;q=1", "x-identity", " identity", ""):
+            for methods in (("HEAD",), ("GET",)):
+                with self.subTest(coding=coding, methods=methods):
+                    self.setUp()
+                    self.undated()
+                    self.coded(coding, methods)
+                    self.assertEqual(self.logged(), f"media-inbox: job {self.jid} provider reply refused (probe)\n")
+                    job = self.q.get(self.jid)
+                    self.assertEqual((job["state"], job["last_error_code"]), ("failed", "invalid-response"))
+                    self.relay.issue.assert_not_called()
+                    self.rpc.call.assert_not_called()
+
     def test_without_an_etag_the_content_is_compared_with_the_providers_hash(self):
         self.undated(BIG, oshash(BYTES))
         self.assertEqual(self.logged(), "")
@@ -869,6 +909,22 @@ class Window(unittest.TestCase):
         self.assertEqual(self.closed, 1)
         self.resolved.assert_not_called()
 
+    def test_a_reply_that_names_the_identity_coding_is_read(self):
+        for coding in ("identity", "Identity", " identity "):
+            with self.subTest(coding=coding):
+                self.answer_with(Content_Encoding=coding)
+                self.assertEqual(self.read(), BYTES[100:164])
+
+    def test_a_reply_with_two_codings_is_refused(self):
+        for codings in (("identity", "identity"), ("identity", "gzip"), ("gzip", "identity")):
+            with self.subTest(codings=codings):
+                self.answer_with()
+                for coding in codings:
+                    self.answer.headers["Content-Encoding"] = coding
+                with self.assertRaises(Rejected) as caught:
+                    self.read()
+                self.assertEqual(caught.exception.args, ("invalid-response",))
+
     def test_any_other_reply_is_refused(self):
         cases = {
             "whole object": dict(status=200), "no content": dict(status=204), "redirect": dict(status=302),
@@ -878,6 +934,9 @@ class Window(unittest.TestCase):
             "other length": dict(Content_Length="63"), "no length": dict(Content_Length=None),
             "other date": dict(Last_Modified="Tue, 03 Mar 2026 09:15:43 GMT"), "no date": dict(Last_Modified=None),
             "chunked": dict(Transfer_Encoding="chunked"), "encoded": dict(Content_Encoding="gzip"),
+            "two codings in one field": dict(Content_Encoding="identity, gzip"),
+            "an empty coding": dict(Content_Encoding=""),
+            "identity and chunked": dict(Content_Encoding="identity", Transfer_Encoding="chunked"),
             "short body": dict(body=BYTES[100:163]), "long body": dict(body=BYTES[100:165]),
         }
         for name, change in cases.items():

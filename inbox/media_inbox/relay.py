@@ -15,6 +15,15 @@ from .direct import HTTP_DATE
 from .settings import ConfigError
 
 
+def plain(fields):
+    """Whether a reply's body is the object's own bytes: no Transfer-Encoding, and no Content-Encoding
+    other than a single `identity`. That value names no coding at all, and one of the provider's file
+    hosts sends it. The engine is never shown the field: the relay writes its own reply headers."""
+    codings = fields.get_all("Content-Encoding") or []
+    return "Transfer-Encoding" not in fields and (
+        not codings or [coding.strip().lower() for coding in codings] == ["identity"])
+
+
 def surrogate(size, modified):
     """The tag the engine is given for an upstream that sends no ETag: a strong tag made from the
     object's length and its Last-Modified date, so it changes when either does. The relay checks the
@@ -187,8 +196,8 @@ class Handler(BaseHTTPRequestHandler):
             with conn.getresponse() as r:
                 if r.status in (401, 403, 410):
                     return self.send_error(403)
-                if (r.status != status or "Transfer-Encoding" in r.headers
-                        or "Content-Encoding" in r.headers or (not ranges and "Content-Range" in r.headers)
+                if (r.status != status or not plain(r.headers)
+                        or (not ranges and "Content-Range" in r.headers)
                         or any(r.headers.get_all(k) != [v] for k, v in required.items())):
                     return self.send_error(502)
                 if self.server.current(self.path) is not grant:
