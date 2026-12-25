@@ -279,7 +279,12 @@ class Changelog(unittest.TestCase):
             release.changelog_section("1.3.0", "# Changelog\n\n## 1.0.0\n\n- First.\n")
 
     def test_the_repository_changelog_has_a_section(self):
-        key, body = release.changelog_section("0.0.0", (ROOT / "CHANGELOG.md").read_text())
+        """The newest section, a version's or Unreleased, is one the notes can take."""
+        text = (ROOT / "CHANGELOG.md").read_text()
+        heading = next(line[3:].strip() for line in text.splitlines() if line.startswith("## "))
+        version = "0.0.0" if heading.lower() == "unreleased" else heading.split()[0].lstrip("v")
+        key, body = release.changelog_section(version, text)
+        self.assertEqual(key, "unreleased" if version == "0.0.0" else version)
         self.assertTrue(body)
 
 

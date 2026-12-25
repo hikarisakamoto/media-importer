@@ -478,7 +478,7 @@ cmd_add() {
   route=$decoded$route
   if [[ ${route,,} =~ ^https?://([^/]*\.)?(elfhosted\.com|stremio\.com|strem\.fun)\.?(:|/|$) ||
         ${route,,} =~ /(playback|resolve|stream|streams|play|stremio|requestdl)(/|$) ]]; then
-    bad "stream link; use media-add --stream - instead"
+    bad "stream link; use mimport to queue it (media-add --stream - only checks it here)"
   fi
   local body
   body=$(jq -cn --arg category "$category" --rawfile url <(printf '%s' "$url") \
