@@ -2,6 +2,18 @@
 
 All notable changes to this project are listed here.
 
+## 0.1.1 (2026-12-25)
+
+### Fixed
+
+- Provider downloads work when the provider's file server sends `Content-Encoding: identity`. Every such
+  job failed with `invalid-response` and the log line `provider reply refused (probe)`, because any
+  `Content-Encoding` header was refused. `identity` names no coding, so a single one is now accepted on
+  the provider path: by the probe, by the read of the two 64 KiB windows and by the relay. Any other
+  coding, and the field sent twice, is refused as before. The engine still sees no `Content-Encoding`,
+  since the relay writes its own reply headers, so the engine options and their contract are unchanged.
+  Direct links are unchanged too: the engine fetches them itself and refuses the field.
+
 ## 0.1.0 (2026-12-25)
 
 First public import of the inbox, the engine and the command-line client, which so far ran privately.

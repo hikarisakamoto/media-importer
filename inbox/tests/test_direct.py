@@ -258,6 +258,9 @@ class Resolve(Case):
             "part without length": (None, part(**{"content-length": None})),
             "part is chunked": (None, part(**{"transfer-encoding": "chunked"})),
             "part is compressed": (None, part(**{"content-encoding": "br"})),
+            # The engine fetches a direct link itself and refuses the field whatever it says.
+            "part names the identity coding": (None, part(**{"content-encoding": "identity"})),
+            "head names the identity coding": (head(**{"content-encoding": "identity"}), ok),
             "full reply with a range": (None, head(**{"content-range": "bytes 0-999/1000"})),
             "full reply without length": (None, Probe(200, {"etag": '"v1"'})),
             "full reply, length zero": (None, head(size=0)),

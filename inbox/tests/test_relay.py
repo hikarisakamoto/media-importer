@@ -254,6 +254,31 @@ class RelayCase(unittest.TestCase):
         self.assertNotIn("canary", "\n".join(forwarded.values()).lower())
         self.assertEqual(self.closed(), 1)
 
+    # -- an upstream that names the identity coding --------------------------------------------
+
+    def test_the_identity_coding_is_accepted_and_never_passed_on(self):
+        for coding in ("identity", "Identity"):
+            for span, status, body in (("bytes=%d-%d" % SPAN, 206, DATA[SPAN[0]:SPAN[1] + 1]), (None, 200, DATA)):
+                with self.subTest(coding=coding, span=span):
+                    self.provider.validators = [("ETag", ETAG), ("Content-Encoding", coding)]
+                    got, headers, received = self.get(span=span)
+                    self.assertEqual((got, received), (status, body))
+                    self.assertNotIn("content-encoding", headers)     # the engine refuses the field
+        local = self.dated()
+        self.provider.validators = [("Last-Modified", DATE), ("Content-Encoding", "identity")]
+        got, headers, _ = self.get(local)
+        self.assertEqual((got, headers.get("etag")), (206, surrogate(SIZE, DATE)))
+        self.assertNotIn("content-encoding", headers)
+
+    def test_any_other_coding_is_refused(self):
+        for codings in (["gzip"], ["br"], ["identity, gzip"], [""], ["identity", "identity"], ["identity", "gzip"]):
+            with self.subTest(codings=codings):
+                self.provider.validators = [("ETag", ETAG), *(("Content-Encoding", coding) for coding in codings)]
+                self.assertEqual(self.get()[0], 502)
+                self.assertEqual(self.get(span=None)[0], 502)
+        self.provider.validators = [("ETag", ETAG), ("Content-Encoding", "identity"), ("Transfer-Encoding", "chunked")]
+        self.assertEqual(self.get()[0], 502)
+
     # -- an upstream without an ETag -----------------------------------------------------------
 
     def dated(self, date=DATE):
