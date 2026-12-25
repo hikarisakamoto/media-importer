@@ -2,6 +2,35 @@
 
 All notable changes to this project are listed here.
 
+## 0.2.0 (2026-12-26)
+
+### Added
+
+- Devices can be allowed without a token (`DEVICE_APPROVAL`, default `off`). A device the inbox does
+  not know sends one link from the page with no sign-in. The link is held encrypted, outside the queue,
+  and nothing is done with it until the owner presses Allow or Deny in Settings. Allow queues it and
+  trusts the device; Deny drops it and refuses the device for a day. With `DEVICE_APPROVAL=header` a
+  trusted device is recognised by the reverse proxy's `X-Device-Id` request header first, so every
+  browser on it is known with nothing stored on it, and by a cookie second; with `cookie`, by the
+  cookie alone. A trusted device has a device's rights and never the owner's.
+  [docs/configuration.md](docs/configuration.md#devices-without-a-token-device_approval) says when
+  `header` is safe to use.
+- Routes, all additions to version 1 of the interface: `POST /api/v1/requests`, `GET /api/v1/request`,
+  `GET /api/v1/requests`, `POST /api/v1/requests/<id>/allow` and `/deny`. `GET /api/v1/session` may say
+  `"approved":true`, the device list gains `approved`, `label` and `family` for such devices, and the
+  owner's status reply gains `requests`.
+
+### Changed
+
+- A device's `last_used_at` is now also updated when it uses a session, not only its token.
+
+### Upgrading
+
+- No schema change: the database stays at version 7. Held items and trusted devices are rows of
+  `settings` whose keys start with `approval.`, and a trusted device is an entry of `tokens` like any
+  device. An earlier release ignores those rows, so the image can be rolled back; devices allowed
+  without a token are then unknown until the newer image runs again.
+
 ## 0.1.1 (2026-12-25)
 
 ### Fixed

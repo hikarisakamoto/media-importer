@@ -11,6 +11,7 @@ Where to start reading:
 | `settings.py` | Reads the environment; errors name the key, never the value. |
 | `db.py` | The SQLite queue, its schema and the state transitions. |
 | `listener.py`, `server.py`, `auth.py` | The HTTP listener, the routes, sign-in and permissions. |
+| `approval.py` | Devices the owner allows without a token: the held first item, and how a trusted device is recognised. |
 | `security.py` | Destination parsing, vetting and pinned connections. |
 | `direct.py`, `torbox.py`, `torbox_http.py`, `relay.py` | The two fetch paths. |
 | `addon.py` | Reads which torrent a pasted add-on playback link plays. |

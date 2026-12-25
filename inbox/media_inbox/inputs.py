@@ -75,6 +75,23 @@ class Inputs:
         return self.queue.submit(canonical, submitter=submitter, provider="direct", seal=seal,
                                  admission=admission)
 
+    def check(self, url):
+        """What `direct` checks of a link from its text alone. Nothing is resolved or stored."""
+        _direct(url, self.policy)
+
+    def seal(self, text, context):
+        """Text encrypted under the link key and bound to `context`, for a held item."""
+        nonce = os.urandom(12)
+        return nonce + _cipher(self.key).encrypt(nonce, text.encode(), context.encode())
+
+    def unseal(self, blob, context):
+        from cryptography.exceptions import InvalidTag
+
+        try:
+            return _cipher(self.key).decrypt(blob[:12], blob[12:], context.encode()).decode()
+        except InvalidTag:
+            raise ValueError("invalid-input") from None
+
     def torbox(self, item, file, *, submitter, admission=None):
         ref = {"item": item}
         if file is not None:

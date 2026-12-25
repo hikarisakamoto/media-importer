@@ -44,7 +44,11 @@ class SettingsTests(unittest.TestCase):
             "LIBRARY_ID", "PUBLIC_ORIGIN", "INBOX_GATEWAY", "MEDIA_MIN_FREE_GIB", "MEDIA_DOWNLOADS_MAX_GIB",
             "MEDIA_LIBRARY_SOFT_GIB", "MAX_JOB_GIB", "MAX_QUEUE", "SUBMISSIONS_PER_HOUR", "ALLOW_HTTP",
             "ALLOWED_PORTS", "ARIA2_RPC_HOST", "ARIA2_RPC_PORT", "TORBOX_AUTH", "TORBOX_SPLITS", "RELAY_BIND",
-            "RELAY_PEER", "BACKUP_SLOT_UTC", "BACKUP_GRACE_SECONDS", "IMPORT_AUTO_ACCEPT", "INBOX_SETUP"})
+            "RELAY_PEER", "BACKUP_SLOT_UTC", "BACKUP_GRACE_SECONDS", "IMPORT_AUTO_ACCEPT", "INBOX_SETUP",
+            "DEVICE_APPROVAL"})
+        self.assertEqual(Settings.from_env(env).device_approval, "off")
+        for mode in ("cookie", "header"):
+            self.assertEqual(Settings.from_env(env | {"DEVICE_APPROVAL": mode}).device_approval, mode)
 
     def test_invalid_fields(self):
         for key, value in [
@@ -54,6 +58,9 @@ class SettingsTests(unittest.TestCase):
             ("PUBLIC_ORIGIN", "https://example.test:65536"),
             ("ALLOW_HTTP", "yes"),
             ("IMPORT_AUTO_ACCEPT", "1"),
+            ("DEVICE_APPROVAL", "true"),
+            ("DEVICE_APPROVAL", "Header"),
+            ("DEVICE_APPROVAL", ""),
             ("MAX_JOB_GIB", "151"),
             ("MAX_QUEUE", "0"),
             ("ALLOWED_PORTS", "443,65536"),

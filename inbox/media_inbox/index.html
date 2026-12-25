@@ -18,6 +18,19 @@
     <label>Password or token<input type="password" id="secret" autocomplete="off" required maxlength="1024"></label>
     <button class="primary">Continue</button>
   </form>
+  <section id="door" hidden>
+    <form id="ask" autocomplete="off">
+      <h2>Send a first download</h2>
+      <p>This device is new here. Send one link. The owner allows it once, and this device is known from then on.</p>
+      <label>Link<textarea id="first" autocomplete="off" spellcheck="false" autocapitalize="off" required></textarea></label>
+      <label>Category<select id="firstcategory"><option>auto</option><option>movie</option><option>series</option>
+        <option>anime</option><option>documentary</option><option>video</option></select></label>
+      <label>Name for this device · optional<input id="label" maxlength="40" autocomplete="off"></label>
+      <button class="primary">Send for approval</button>
+    </form>
+    <p id="waiting" hidden></p>
+    <button id="signin">Sign in with a password or token</button>
+  </section>
   <div id="home" hidden>
     <nav><button data-tab="queue">Queue</button><button data-tab="add">Add</button>
       <button data-tab="settings">Settings</button></nav>
@@ -51,6 +64,7 @@
     </section>
     <section id="settings" hidden>
       <p id="account"></p><p id="current"></p>
+      <button id="ownerin" hidden>Sign in as owner</button>
       <div id="owner" hidden>
         <button id="watch">Review Watch Later</button>
         <form id="limits"><h2>Download limits</h2>
@@ -58,6 +72,7 @@
           <label>Mbps · 0 for unlimited<input id="speed" type="number" min="0" max="10000" required></label>
           <button>Save limits</button></form>
         <button id="imports"></button>
+        <div id="requests"></div>
         <form id="issue" autocomplete="off"><h2>Devices</h2>
           <label>Device name<input id="name" required pattern="[a-z0-9][a-z0-9_\-]{0,62}"></label>
           <button>Issue token</button></form>

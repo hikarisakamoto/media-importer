@@ -124,6 +124,13 @@ leaves `paused`.
 
 ## The import pipeline
 
+0. **A device the inbox does not know** (only where `DEVICE_APPROVAL` is not `off`) sends one link with
+   no sign-in. Only the link's text is checked. The item is held, encrypted, outside the queue: no name
+   is resolved, the provider is not asked, the queue is not compared, and the device is told nothing
+   but that it waits. When the owner allows it, the item goes through step 1 as that device's
+   submission, and the device is trusted from then on; a held item never becomes two jobs, because the
+   item is dropped in the transaction that trusts the device, after the job exists, and a repeat meets
+   the job as a duplicate.
 1. **Submit.** A signed-in person sends a link, or a provider reference (an item number and optionally a
    file number). Direct links are parsed, checked against the scheme and port policy, and their host's
    addresses are vetted before the job is created (this lookup also waits for the egress proof). The
@@ -270,6 +277,11 @@ What the database holds, and what it does not:
   alphabet ([invariants.md](invariants.md), rule 4). The title itself is not stored.
 - Device tokens and session values are stored as SHA-256 digests. The owner password is stored as a salt
   and a PBKDF2-SHA256 verifier (600,000 iterations).
+- Where devices may be allowed without a token (`DEVICE_APPROVAL`), their state is rows of `settings`
+  whose keys start with `approval.`: a held first item with its link, category and title encrypted under
+  the link key; for a trusted device its label, its kind, and SHA-256 digests of the device id and of the
+  request cookie it is known by. A trusted device is also an entry of `tokens` whose token nobody holds.
+  The schema is unchanged, and an earlier release ignores these rows.
 - Errors are fixed codes such as `object-missing` or `retry-exhausted`. No URL, provider reply text or
   exception text is stored or logged.
 - Some columns are never written or read: `jobs.kind`, `jobs.last_error_text`, `jobs.target_path`,

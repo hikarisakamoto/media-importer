@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from . import egress, providers, security
+from .approval import Approval
 from .aria2 import Driver
 from .auth import Auth
 from .backup import Backup
@@ -61,6 +62,10 @@ def assemble(settings, root, state, *, api=None, relay=None):
     queue = Queue(state / "inbox.sqlite")
     auth = Auth(queue, settings.public_origin, signing)
     inputs = Inputs(queue, link, security.Policy(settings.allow_http, settings.allowed_ports))
+    # Devices allowed without a token: off, by a cookie, or by the proxy's device id first.
+    approval = (Approval(queue, inputs, header=settings.device_approval == "header")
+                if settings.device_approval != "off" else None)
+    auth.approval = approval
     storage = Storage(queue, settings)
     library = Library(queue, settings, state=state)
     library.refresh()
@@ -76,7 +81,7 @@ def assemble(settings, root, state, *, api=None, relay=None):
                        relay=relay, resolve=_resolve) if enabled_provider else None)
     jobs = Jobs(auth, inputs, accepted, settings, resolve=_resolve, torbox=provider,
                 cleanup=cleanup, organiser=organiser, driver=driver, limits=limits, health=health,
-                storage=storage)
+                storage=storage, approval=approval)
     direct = Direct(inputs, driver)
     backup = Backup(queue, state, at=settings.backup_at, grace=settings.backup_grace)
 

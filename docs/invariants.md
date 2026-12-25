@@ -70,6 +70,14 @@ title typed at submission and, when `IMPORT_AUTO_ACCEPT=true`, the provider's fi
 (both `jobs.title_hint`), and the library paths of a job's planned or placed files (`files.final_path`,
 and `temporary_files.relative` once placed).
 
+A first item held for the owner (`DEVICE_APPROVAL`) is the one place where a link waits outside a job:
+the link, which may be an add-on's playback link, the category and the typed title are stored together,
+encrypted under the link key and bound to the held item, until the owner allows or denies it or 24 hours
+pass; then the row is deleted. An add-on link is read into its two numbers at release, as for any
+submission, and is not kept by the job. Stored in the clear beside it are the name the person gave the
+device and the kind of device and browser from a fixed list; the device id is stored only as a SHA-256.
+The owner alone sees the typed title of a held item, in the title alphabet; nobody is shown its link.
+
 Names reach replies to the owner's own session (signed in with the password) alone: the held files of a
 review (`inspect`), the files of a provider item (`torbox/files`), the placed Watch Later paths
 (`cleanup/items`) and, on every job of the job list and the job detail, a `title`. A device, whether it
@@ -103,7 +111,9 @@ listing the same job gets no `title`.
 `inbox/tests/test_server.py`: `test_titles_go_to_the_owner_session_alone`,
 `test_hostile_stored_titles_come_out_normalised_and_capped`,
 `test_a_job_without_a_title_shows_nothing_of_its_link` and
-`test_a_title_comes_from_the_library_name_then_the_stored_hint`.
+`test_a_title_comes_from_the_library_name_then_the_stored_hint`. For a held first item,
+`inbox/tests/test_approval.py` (`test_nothing_is_resolved_looked_up_or_queued_before_the_owner_allows_it`
+and `test_an_addon_link_is_read_at_release_and_then_forgotten`).
 
 ## 5. The engine enforces the size and the ETag
 

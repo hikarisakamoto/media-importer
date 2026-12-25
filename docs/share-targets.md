@@ -57,7 +57,9 @@ both paths from the root, with scope `/`.
 Safari has no share target, so the Shortcut sends to the API itself with its own device token. It
 has no preview step; it filters locally first and the server's checks stay the control. Create a
 device named for the phone in Settings → Devices and paste its token into step 5. Revoke that
-device if the phone is lost.
+device if the phone is lost. A phone the owner allowed without a token (`DEVICE_APPROVAL`) still needs
+this token for the Shortcut: without a token the inbox accepts a change only from its own page (the
+request must carry the page's `Origin`). The page itself, opened in Safari, needs no token.
 
 1. Shortcut details: **Show in Share Sheet**, receive **URLs** only. If there is no input: stop.
 2. **Text**: Shortcut Input. Call it Link.
