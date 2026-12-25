@@ -63,6 +63,15 @@ def probes():
     return [thread for thread in threading.enumerate() if thread.name.startswith("health-")]
 
 
+def until(read, expected, seconds=30):
+    """`read()` once it equals `expected`, or its last value after `seconds`. For what a busy machine may
+    delay past a short limit: the database check writes to disk, and a probe's thread ends when it is run."""
+    deadline = time.monotonic() + seconds
+    while (value := read()) != expected and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return value
+
+
 def settle():
     deadline = time.monotonic() + 5
     while probes() and time.monotonic() < deadline:
@@ -312,26 +321,36 @@ class HealthTests(unittest.TestCase):
     def test_hung_call_fails_in_time_without_piling_up_threads(self):
         for name, part in self.parts.items():
             with self.subTest(check=name):
-                # The limit must leave the checks that do not hang time to answer on a slow machine:
-                # with 0.1 s a busy runner sometimes failed a second check and the test with it.
+                # What the limit decides is asserted on every round: the hung check fails, in time, with
+                # one call. A check that does not hang may miss the same limit on a busy machine (0.1 s,
+                # then 0.5 s, each failed a release build once), so what is said of the others is polled.
                 limit, rounds = 0.5, 3
                 checker = self.build(timeout=limit)
                 part.calls.clear()
                 release = part.hang()
-                started = time.monotonic()
-                for _ in range(rounds):
-                    result = checker.check()
-                    self.assertEqual([key for key in CHECKS if not result[key]], [name])
-                self.assertLess(time.monotonic() - started, rounds * limit + 2)
-                self.assertEqual(len(part.calls), 1)  # one call in flight, never a second
-                self.assertEqual([thread.name for thread in probes()], [f"health-{name}"])
-                self.assertEqual(list(self.markers()), [f"inbox-{name}"])
-                part.release = None
-                release.set()
+                try:
+                    started = time.monotonic()
+                    for _ in range(rounds):
+                        self.assertIs(checker.check()[name], False)
+                    self.assertLess(time.monotonic() - started, rounds * (limit + health.MARK_WAIT) + 2)
+                    self.assertEqual(len(part.calls), 1)  # one call in flight, never a second
+
+                    def failing():
+                        return [key for key, healthy in checker.check().items() if not healthy]
+                    self.assertEqual(until(failing, [name]), [name])  # the hang fails no other check
+                    self.assertEqual(until(lambda: [thread.name for thread in probes()], [f"health-{name}"]),
+                                     [f"health-{name}"])
+                    self.assertEqual(until(lambda: (checker.check(), list(self.markers()))[1], [f"inbox-{name}"]),
+                                     [f"inbox-{name}"])
+                    self.assertEqual(len(part.calls), 1)
+                finally:  # a failure above must not leave the part hung for the checks that follow
+                    part.release = None
+                    release.set()
                 self.assertEqual(settle(), [])
-                self.assertTrue(all(checker.check().values()))
+                self.assertIs(checker.check()[name], True)
                 self.assertEqual(len(part.calls), 2)
-                self.assertEqual(self.markers(), {})
+                self.assertIs(until(lambda: all(checker.check().values()), True), True)
+                self.assertEqual(until(lambda: (checker.check(), self.markers())[1], {}), {})
 
     def test_everything_hung_still_answers_within_one_timeout(self):
         limit = 0.5  # room for the database and backup checks, which do not hang, on a slow machine
@@ -342,10 +361,11 @@ class HealthTests(unittest.TestCase):
         result = checker.check()
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, limit * len(self.parts))  # side by side, not one after another
-        self.assertEqual(result, dict.fromkeys(CHECKS, False) | {"database": True, "backup": True})
-        self.assertEqual(len(probes()), len(self.parts))
-        self.assertEqual(checker.check(), result)
-        self.assertEqual(len(probes()), len(self.parts))
+        self.assertEqual([result[name] for name in self.parts], [False] * len(self.parts))
+        expected = dict.fromkeys(CHECKS, False) | {"database": True, "backup": True}
+        self.assertEqual(until(checker.check, expected), expected)  # the two that do not hang still answer
+        self.assertEqual(until(lambda: len(probes()), len(self.parts)), len(self.parts))
+        self.assertEqual(sum(len(part.calls) for part in self.parts.values()), len(self.parts))  # one call each
 
     def test_concurrent_callers_share_one_probe(self):
         release = self.rpc.hang()
