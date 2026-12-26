@@ -6,7 +6,8 @@ through a guarded download engine, checks them, and places them in a media libra
 ## What it does
 
 - **Queues links a person submits**, from the web page it serves, from a phone's share menu, or from the
-  Bash client in `cli/`. Each person or device signs in; one owner manages the rest.
+  Bash client in `cli/`. Each person or device signs in, or the owner allows a device once and it needs
+  no token after that; one owner manages the rest.
 - **Fetches them through a guarded aria2.** The inbox vets every destination itself, then hands the
   engine (aria2 with a small patch) the exact size and ETag it may accept. Files held at a cloud download
   provider can be fetched as well, by item and file number, through a private relay.
@@ -27,7 +28,7 @@ or serve media.
 
 ## Status
 
-Version 0.1.0 is the first release: the first public import of a service that ran privately before. Each
+Version 0.1.0 was the first release: the first public import of a service that ran privately before. Each
 release publishes the two images, the client archive and the files named in
 [docs/releasing.md](docs/releasing.md); [CHANGELOG.md](CHANGELOG.md) lists what changed.
 
