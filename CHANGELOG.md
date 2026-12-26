@@ -2,6 +2,26 @@
 
 All notable changes to this project are listed here.
 
+## 0.3.0 (2026-12-26)
+
+### Added
+
+- The owner can remove Watch Later files from the page. A removal needs a fresh report of what is being
+  played, which a program on the host writes to `/run/media-playback/playing.json`
+  ([docs/configuration.md](docs/configuration.md#playback-reports)). Without the report every removal is
+  refused, as before.
+- Files deleted by other means, for example in the media server, are noticed: they leave the Watch Later
+  list and their source can be submitted again without `forget`. The inbox looks when the owner opens the
+  list, when a submission is refused as a duplicate and before an import, never on a timer.
+
+### Changed
+
+- Removing a file also removes the folders it leaves empty.
+
+### Upgrading
+
+- No schema change and no new setting. The mount is optional.
+
 ## 0.2.0 (2026-12-26)
 
 ### Added

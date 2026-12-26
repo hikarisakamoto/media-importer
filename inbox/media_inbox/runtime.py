@@ -11,7 +11,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import egress, providers, security
+from . import egress, playback, providers, security
 from .approval import Approval
 from .aria2 import Driver
 from .auth import Auth
@@ -69,8 +69,8 @@ def assemble(settings, root, state, *, api=None, relay=None):
     storage = Storage(queue, settings)
     library = Library(queue, settings, state=state)
     library.refresh()
-    # Unknown playback must prevent deletion until the sessions bridge is available.
-    cleanup = Cleanup(auth, lambda _: {})
+    # Without a fresh report of what is being played nothing is removed (playback.py).
+    cleanup = Cleanup(auth, playback.status, present=library.present)
     organiser = Organiser(Imports(storage, library, cleanup), auto=settings.import_auto_accept)
     driver = Driver(queue, rpc, storage=storage)
     limits = Limits(queue, rpc)

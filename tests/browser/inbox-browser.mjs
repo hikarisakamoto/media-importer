@@ -677,14 +677,14 @@ try {
   await listed();
   assert.equal(await js(`$("detail").textContent.includes("Remove file") || !!document.querySelector("img")`), false);
   assert.equal(cleanup("select").length, 2);
-  // As the server answers today, playback is unknown for every file: one plain sentence, no removal controls.
+  // Without a report of what is being played, playback is unknown for every file: one plain sentence, no removal controls.
   const known = watch;
   watch = known.map(item => ({...item, active:null, played:null}));
   await js(`$("close").click()`);
   await listed();
   assert.equal(await js(`$("detail").querySelectorAll("button").length`), 0);
   assert.deepEqual(await js(`[...$("detail").children].filter(e => e.tagName === "P").map(p => p.textContent)`),
-    ["Files can’t be removed here yet: the inbox can’t tell whether someone is watching them. They stay in Watch Later."]);
+    ["Files can’t be removed right now: the inbox can’t tell whether someone is watching them. They stay in Watch Later."]);
   assert.equal(await js(`$("detail").querySelectorAll("article p, article small").length`), 0);
   watch = known;
   await js(`$("close").click()`);

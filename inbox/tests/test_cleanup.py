@@ -1,6 +1,7 @@
 import io
 import json
 import secrets
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,8 +38,10 @@ class WatchLater(unittest.TestCase):
         self.owner = Request(origin, cookie=cookie)
         self.device = Request(origin, bearer=auth.issue(self.owner, "phone"))
         self.status = {"active": False, "played": True}
+        self.present = True  # the library is mounted
         self.answers = {}  # per relative path, for a test that needs the two files to differ
-        self.service = Cleanup(auth, lambda relative: self.answers.get(relative, self.status), root=self.root)
+        self.service = Cleanup(auth, lambda relative: self.answers.get(relative, self.status), root=self.root,
+                               present=lambda: self.present)
         self.job = self.q.submit("show", submitter="owner")
         self.q.transition(self.job, "resolving")
         self.q.reconcile(self.job, self.q.prepare_dispatch(self.job, 10), found=True)
@@ -204,3 +207,73 @@ class WatchLater(unittest.TestCase):
         self.service.confirm(self.owner, self.select())
         self.assertFalse(self.file.exists())
         self.assertEqual([item["source"] for item in self.service.items(self.owner)], ["two"])
+
+    def listed(self):
+        return [item["source"] for item in self.service.items(self.owner)]
+
+    def test_removal_takes_the_folder_it_empties_and_nothing_else(self):
+        self.service.confirm(self.owner, self.select())
+        self.assertTrue(self.directory.is_dir())  # the second file is still in it
+        self.service.confirm(self.owner, self.select("two"))
+        self.assertFalse(self.directory.exists())
+        self.assertTrue(self.root.is_dir())
+
+    def test_removal_keeps_a_folder_with_a_file_of_someone_elses(self):
+        (self.directory / "notes").write_bytes(b"keep")
+        self.service.confirm(self.owner, self.select())
+        self.service.confirm(self.owner, self.select("two"))
+        self.assertEqual([path.name for path in self.directory.iterdir()], ["notes"])
+
+    def test_a_file_deleted_elsewhere_leaves_the_list_and_frees_its_source(self):
+        self.assertFalse(self.service.sweep())
+        self.file.unlink()
+        self.assertEqual(self.listed(), ["two"])
+        with self.assertRaises(Duplicate):  # one file of the job is still there
+            self.q.submit("show", submitter="owner")
+        (self.directory / "two").unlink()
+        self.directory.rmdir()  # as a media server deletes the whole folder
+        self.assertTrue(self.service.sweep())
+        self.assertFalse(self.service.sweep())
+        self.assertEqual(self.listed(), [])
+        self.assertEqual(self.q.get(self.job)["state"], "imported")
+        self.assertNotEqual(self.job, self.q.submit("show", submitter="owner"))
+
+    def test_an_absent_library_makes_nothing_look_gone(self):
+        self.present = False
+        self.file.unlink()
+        self.assertFalse(self.service.sweep())
+        self.assertEqual(self.listed(), ["one", "two"])
+        self.present = True
+        self.root.rename(self.root.with_name("elsewhere"))
+        self.assertFalse(self.service.sweep())
+        self.assertEqual(self.listed(), ["one", "two"])
+
+    def test_a_library_that_goes_away_during_the_sweep_changes_nothing(self):
+        self.file.unlink()
+        answers = iter((True, False))
+        self.service.present = lambda: next(answers)
+        self.assertFalse(self.service.sweep())
+        self.service.present = lambda: False
+        self.assertEqual(self.listed(), ["one", "two"])
+
+    def test_only_an_empty_path_counts_as_gone(self):
+        self.file.write_bytes(b"another file, same path")
+        (self.directory / "two").unlink()
+        (self.directory / "two").symlink_to("nowhere")
+        self.assertFalse(self.service.sweep())
+        self.directory.rename(self.root / "old")
+        self.directory.symlink_to(self.root / "old")  # cannot be followed, so it cannot be judged
+        self.assertFalse(self.service.sweep())
+        self.assertEqual(self.listed(), ["one", "two"])
+
+    def test_a_submission_refused_as_duplicate_is_tried_again_when_the_file_is_gone(self):
+        api = Jobs(self.service.auth, SimpleNamespace(queue=self.q), None, None, cleanup=self.service)
+        api._admit = lambda name, data, canary: (201, {"id": self.q.submit(data["url"], submitter=name)})
+        with self.assertRaises(Duplicate):
+            api._submit("owner", {"url": "show"})
+        shutil.rmtree(self.directory)
+        status, body = api._submit("owner", {"url": "show"})
+        self.assertEqual(status, 201)
+        self.assertNotEqual(body["id"], self.job)
+        with self.assertRaises(Duplicate):  # the new job holds the source now
+            api._submit("owner", {"url": "show"})

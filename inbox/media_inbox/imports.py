@@ -115,6 +115,7 @@ class Imports:
     def confirm(self, jid, files, *, action=None):
         if not any(f.role == "video" for f in files):
             raise Conflict("Missing video")
+        self.cleanup.sweep()  # a file deleted elsewhere is not a copy already in the library
         with self.queue._write() as db:
             job = self.queue._get(db, jid)
             self.queue._ready(job)

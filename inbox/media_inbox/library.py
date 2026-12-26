@@ -51,6 +51,20 @@ class Library:
         self.available = self._gate(needed)
         return self.available
 
+    def present(self) -> bool:
+        """The library with this identity is mounted, whatever its free space. Opens the library: for
+        a request that needs it, never for an idle poll."""
+        try:
+            fd = os.open(self.root, _DIRECTORY)
+        except OSError:
+            return False
+        try:
+            return self._marker(fd) == self.identity
+        except (OSError, ValueError, Conflict):
+            return False
+        finally:
+            os.close(fd)
+
     def ready(self, job_id, *, copy_bytes=0, outstanding=0) -> bool:
         if any(type(value) is not int or value < 0 for value in (copy_bytes, outstanding)):
             raise ValueError("Invalid byte count")

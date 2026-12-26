@@ -86,8 +86,33 @@ routes are never reached this way: they need the owner's password session.
 | `/data/downloads` | Staging. It must hold the folders `incoming`, `review` and `quarantine`, all on one filesystem. The engine writes each job to `/downloads/<job id>` in its own container, so mount this `incoming` folder there. |
 | `/data/library` | The library. It must hold the marker `.media-library` on the same mount; the inbox creates `temporary/` and the folders below it. |
 | `/run/media-egress` | Read-only proof files, `inbox` and `aria2`, written by an egress filter on the host. Without a fresh proof the inbox makes no outbound request. |
+| `/run/media-playback` | Optional. A read-only report of what is being played, `playing.json`, written by a program on the host ([below](#playback-reports)). Without a fresh one the inbox removes no placed file. |
 | port 8080 | The HTTP listener, on all addresses. The gateway reaches every route; `127.0.0.1` gets only `/livez` and `/healthz`. |
 | port 6801 | The TorBox relay, on `RELAY_BIND` only, when the provider is enabled. |
+
+## Playback reports
+
+The owner can remove a Watch Later file from the page, but only while the inbox knows that nobody is
+watching it. The inbox never asks the media server, whose keys usually give full access. A program on the
+host that may ask writes the answer to `playing.json`, in a folder mounted read-only at
+`/run/media-playback`:
+
+```json
+{"version": 1, "at": 1700000000, "active": ["North Wind (2012)/North Wind (2012).mkv"]}
+```
+
+- `at` is when the media server was asked, in seconds since the epoch. The report counts for 120 seconds, so
+  write it at least once a minute.
+- `active` lists the files being played or paused, relative to `/data/library/temporary`. An empty list says
+  that nothing is, for example because the media server is stopped.
+- When the program cannot tell, it removes the file.
+- The folder and the file must be owned by root and writable by nobody else, the file with mode 0644 and at
+  most 64 KiB. Write it under another name and rename it into place.
+
+A playback that starts after the report is not seen until the next one. The owner confirms each removal.
+
+A file may also be deleted in the media server itself, if it can write to the library. The inbox notices and
+lets the same source be submitted again.
 
 ## Before the first start
 

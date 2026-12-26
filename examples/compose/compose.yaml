@@ -68,6 +68,8 @@ services:
       - { type: bind, source: "${MEDIA_ROOT:?set MEDIA_ROOT}", target: /data, bind: { create_host_path: false } }
       - { type: bind, source: "${INBOX_STATE:?set INBOX_STATE}", target: /state, bind: { create_host_path: false } }
       - { type: bind, source: "${EGRESS_PROOFS:-/run/media-egress}", target: /run/media-egress, read_only: true, bind: { create_host_path: false } }
+      # Optional: lets the owner remove placed files (docs/configuration.md, "Playback reports").
+      # - { type: bind, source: /run/media-playback, target: /run/media-playback, read_only: true, bind: { create_host_path: false } }
     mem_limit: 512m                  # ffprobe runs inside this container
     pids_limit: 128
     networks:
