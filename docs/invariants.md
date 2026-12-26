@@ -81,7 +81,7 @@ The owner alone sees the typed title of a held item, in the title alphabet; nobo
 Names reach replies to the owner's own session (signed in with the password) alone: the held files of a
 review (`inspect`), the files of a provider item (`torbox/files`), the placed Watch Later paths
 (`cleanup/items`) and, on every job of the job list and the job detail, a `title`. A device, whether it
-uses its token or a session made with it, gets none of them; it never gets the `title` key, not even as
+uses its token, a session made with it, or was allowed without a token, gets none of them; it never gets the `title` key, not even as
 `null`. The title is the job's library name (the
 file stem of its one video, or the top folder of several), else `title_hint`, else `null`; it is never
 read from the link, its ciphertext, `input_redacted` or `resource_ref`. Before it leaves the server it

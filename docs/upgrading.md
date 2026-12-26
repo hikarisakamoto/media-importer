@@ -70,3 +70,15 @@ Rolling back to `0.1.0-rc.1` keeps working on the same database. That release re
 paused itself as a paused job whose Resume is pending: it resumes it once the egress gate and the storage
 are open, and answers Cancel and keep with `409` until the resume has run. Its page shows the code as it
 is, and the code stays on the job after the resume; this release removes it at the job's next move.
+
+## Devices allowed without a token
+
+Release 0.2.0 leaves the schema at 7. What `DEVICE_APPROVAL` stores (held first items, the devices the
+owner allowed and how each is recognised) are rows of `settings` whose keys start with `approval.`, and
+an allowed device is an entry of `tokens` like any device.
+
+Rolling back to 0.1.x keeps working on the same database. That release does not read the `approval.`
+rows or the `DEVICE_APPROVAL` setting, so a device allowed without a token is unknown to it and gets
+the sign-in form; such a device is still in the owner's device list and can be revoked there, and a
+device revoked there stays revoked. When the newer image runs again, the other devices are known again
+and an item that was held is still held, unless its 24 hours have passed.
