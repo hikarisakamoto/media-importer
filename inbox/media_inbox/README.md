@@ -17,6 +17,7 @@ Where to start reading:
 | `addon.py` | Reads which torrent a pasted add-on playback link plays. |
 | `aria2.py`, `rpc.py`, `limits.py` | Dispatch to the engine and its JSON-RPC client. |
 | `egress.py` | The egress proof check. |
+| `playback.py` | Reads the host's report of what is being played, needed before a file is removed. |
 | `organise.py`, `inventory.py`, `validation.py`, `naming.py` | Checking finished downloads and proposing names. |
 | `imports.py`, `placement.py`, `library.py`, `storage.py` | Placing files in the library and the disk budgets. |
 | `health.py`, `backup.py` | Readiness checks, marker files and the daily database copy. |
