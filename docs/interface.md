@@ -298,7 +298,8 @@ Reply `204`.
 A job is shown with these fields: `id`, `state`, `created_at`, `updated_at`, `category_hint`, `provider`,
 `expected_size`, `bytes_done`, `attempts`, `last_error_code`, `next_attempt_at`, `review_reason`, and
 `forgotten`: `true` once the job no longer holds its source, because the owner forgot it
-(`POST /api/v1/jobs/<id>/forget`) or its files were removed through the removal routes, otherwise
+(`POST /api/v1/jobs/<id>/forget`) or all its files were removed (see
+[Removing placed files](#removing-placed-files)), otherwise
 `false`. The states are listed in [architecture.md](architecture.md#the-queue).
 
 For the owner's own session alone, a job also has `title`: its name in the library once it has a plan
@@ -507,8 +508,11 @@ curl -s -b cookies.txt https://media.example.test/api/v1/imports/canary -H 'Cont
 ### `POST /api/v1/cleanup/items`
 
 Owner, no body. Lists placed files that the inbox may remove:
-`200 {"items":[{"job_id","source","relative","active","played"}]}`. `active` and `played` are `null`: the
-playback check is not connected.
+`200 {"items":[{"job_id","source","relative","active","played"}]}`. `active` is `true` while the file is
+being played or paused, `false` when it is not, and `null` when the inbox has no fresh
+[playback report](configuration.md#playback-reports). `played` is `null`: the report does not say.
+A file that was deleted by other means, for example in the media server, is recorded as removed first and
+is not listed.
 
 ```sh
 curl -s -b cookies.txt -X POST https://media.example.test/api/v1/cleanup/items -H 'Origin: https://media.example.test'
@@ -516,9 +520,11 @@ curl -s -b cookies.txt -X POST https://media.example.test/api/v1/cleanup/items -
 
 ### `POST /api/v1/cleanup/select` and `POST /api/v1/cleanup/confirm`
 
-**Currently always refused** with `409 {"error":"invalid-state"}`: a file is removed only when playback is
-known to be inactive, and the playback check is not connected. The bodies are `{"job_id","source"}` and
-`{"confirm"}`.
+Owner. `select` takes `{"job_id","source"}` and replies `200 {"relative","confirm"}`; the value is good once
+and for 60 seconds. `confirm` takes `{"confirm"}`, deletes that one file and the folders it leaves empty,
+and replies `200 {"removed":true}`. Both answer `409 {"error":"invalid-state"}` unless `active` is `false`
+at that moment, and when the file is no longer the one that was imported. Once a job has no file left, its
+source may be submitted again.
 
 ```sh
 curl -s -b cookies.txt https://media.example.test/api/v1/cleanup/select -H 'Content-Type: application/json' \
@@ -529,7 +535,8 @@ curl -s -b cookies.txt https://media.example.test/api/v1/cleanup/select -H 'Cont
 
 Owner, no body, needs the `Origin` header; a device, with a token or a session, gets `403`. For a job in
 `imported` whose file the owner removed from the library by other means: the same source may then be
-submitted again. Only the job's `forgotten` mark is set. No file is touched, and the job stays `imported`
+submitted again. It is seldom needed: the inbox looks for deleted files itself when the owner opens the
+list above, when a submission is refused as a duplicate and before an import. Only the job's `forgotten` mark is set. No file is touched, and the job stays `imported`
 and listed. Reply `200 {"id":"…","state":"imported","forgotten":true}`, also when the job was already
 forgotten, which stores nothing new. Any other state is `409 {"error":"invalid-state"}`, an unknown job
 `404`.

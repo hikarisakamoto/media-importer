@@ -83,23 +83,30 @@ def enforced(*_job, connect=socket.create_connection) -> bool:
         return False
 
 
-def _verified(name=NAME) -> bool:
-    folder = os.open(DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+def read_proof(directory: str, name: str, limit: int) -> bytes | None:
+    """A file only the host's root can have written: a root-owned regular file, mode 0644 and at most
+    `limit` bytes, in a root-owned folder mounted read-only. None when it is anything else."""
+    folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         info = os.fstat(folder)
         if info.st_uid != OWNER or info.st_mode & 0o022 or not os.fstatvfs(folder).f_flag & os.ST_RDONLY:
-            return False
+            return None
         proof = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
         try:
             info = os.fstat(proof)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != OWNER or stat.S_IMODE(info.st_mode) != 0o644
-                    or info.st_size > MAX_BYTES):
-                return False
-            match = LINE.fullmatch(os.read(proof, MAX_BYTES + 1))
+                    or info.st_size > limit):
+                return None
+            data = os.read(proof, limit + 1)
+            return data if len(data) <= limit else None
         finally:
             os.close(proof)
     finally:
         os.close(folder)
+
+
+def _verified(name=NAME) -> bool:
+    match = LINE.fullmatch(read_proof(DIRECTORY, name, MAX_BYTES) or b"")
     if not match:
         return False
     age = int(time.time()) - int(match[1])

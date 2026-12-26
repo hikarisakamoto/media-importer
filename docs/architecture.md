@@ -137,7 +137,9 @@ leaves `paused`.
    canonical link is stored only encrypted (below). The same source is refused while an earlier job for
    it exists, unless that job was cancelled, or was imported and then forgotten by the owner
    (`POST /api/v1/jobs/<id>/forget`, which sets the job's `cleared` mark and touches no file) or had its
-   files removed through the inbox. When the source comes back, the forgotten job's placed file counts as
+   files removed, through the inbox or by other means. Before it refuses a duplicate, the inbox checks for
+   placed files that are gone and records them as removed; it does so only while the library's marker is in
+   place, so an unmounted library makes nothing look deleted. When the source comes back, the forgotten job's placed file counts as
    a copy already in the library only while it is still at its path (step 7).
 2. **Resolve.** The processing worker probes the source (two fetch paths, below) and learns the exact
    size, and a strong ETag when the server gives one.
@@ -264,6 +266,7 @@ proofs is not part of this repository yet.
 | `/data/library/.importing/` | Copies in progress when the library is on another file system | |
 | `/run/secrets/` | `aria2_rpc_secret`, `providers`, `inbox_secret_key`, `inbox_link_key` | Compose secrets, read-only |
 | `/run/media-egress/` | The egress proofs | root-owned, mounted read-only |
+| `/run/media-playback/` | Optional: the report of what is being played | root-owned, mounted read-only |
 
 What the database holds, and what it does not:
 

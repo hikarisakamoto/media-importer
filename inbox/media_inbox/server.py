@@ -445,7 +445,13 @@ class Jobs:
 
     def _submit(self, name, data, *, canary=False):
         try:
-            return self._admit(name, data, canary)
+            try:
+                return self._admit(name, dict(data), canary)
+            except Duplicate:
+                # The earlier job's file may have been deleted elsewhere, for example in the media server.
+                if self.cleanup is None or not self.cleanup.sweep():
+                    raise
+                return self._admit(name, dict(data), canary)
         except (Conflict, Resubmit):
             raise  # their own replies: 409, 429 or 503
         except ProviderError:

@@ -603,13 +603,12 @@ bind($("watch"), "click", async () => {
   // tell for any file, say so once instead of under every file.
   const blind = items.length > 0 && items.every(item => typeof item.active !== "boolean");
   node(panel, "p", !items.length ? "No Watch Later files to review." : blind ?
-    "Files can’t be removed here yet: the inbox can’t tell whether someone is watching them. They stay in Watch Later." :
+    "Files can’t be removed right now: the inbox can’t tell whether someone is watching them. They stay in Watch Later." :
     "Played files stay until you remove them.");
   for (const item of items) {
     const box = node(panel, "article");
     node(box, "h3", item.relative);
     if (typeof item.played === "boolean") node(box, "p", item.played ? "Played" : "Not played");
-    else if (!blind) node(box, "p", "Can’t tell whether it was played.");
     if (item.active !== false) {
       if (!blind) node(box, "small", item.active === true ? "Someone is watching it now." :
         "Can’t be removed: the inbox can’t tell whether someone is watching it.");

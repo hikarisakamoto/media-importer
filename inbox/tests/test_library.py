@@ -120,6 +120,18 @@ class GateTests(LibraryTestCase):
                 self.mark(text)
                 self.assertReady(True)
 
+    def test_present_asks_for_the_identity_alone(self):
+        self.fs.f_bavail = 0  # a full disk is when files are deleted
+        self.assertIs(self.gate().present(), True)
+        self.assertIs(self.gate(root=self.base / "absent").present(), False)
+        for text in ("", f"library_id={uuid.uuid4()}\n", b"\xff"):
+            with self.subTest(text=text):
+                self.mark(text)
+                self.assertIs(self.gate().present(), False)
+        (self.root / ".media-library").unlink()
+        self.assertIs(self.gate().present(), False)
+        self.assertEqual(self.queue.waited, [])
+
     def test_wrong_or_malformed_marker_is_refused(self):
         other = uuid.uuid4()
         markers = {

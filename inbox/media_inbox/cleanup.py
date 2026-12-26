@@ -1,4 +1,8 @@
-"""Owner-confirmed, one-file-at-a-time removal from the private Watch Later tree."""
+"""Owner-confirmed, one-file-at-a-time removal from the private Watch Later tree.
+
+A file may also leave the tree by other means, such as a delete in the media server. `sweep()` finds
+those and records them as removed, so that their source can be submitted again. It deletes nothing.
+"""
 
 import os
 import secrets
@@ -50,10 +54,49 @@ def _open(root, relative):
         yield parent, parts[-1], identity
 
 
+def _absent(root, relative):
+    """True only when nothing is at the path below an existing root. Whatever cannot be read, and
+    anything else that is there, counts as present."""
+    with ExitStack() as stack:
+        try:
+            parent = os.open(root, DIRECTORY)
+        except OSError:
+            return False
+        stack.callback(os.close, parent)
+        *folders, name = relative.split("/")
+        try:
+            for component in folders:
+                parent = os.open(component, DIRECTORY, dir_fd=parent)
+                stack.callback(os.close, parent)
+            os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+        return False
+
+
+def _prune(root, relative):
+    """Remove the folders a removed file leaves empty, never the root or a folder that holds anything."""
+    folders = relative.split("/")[:-1]
+    try:
+        while folders:
+            with ExitStack() as stack:
+                parent = os.open(root, DIRECTORY)
+                stack.callback(os.close, parent)
+                for component in folders[:-1]:
+                    parent = os.open(component, DIRECTORY, dir_fd=parent)
+                    stack.callback(os.close, parent)
+                os.rmdir(folders.pop(), dir_fd=parent)
+    except OSError:
+        pass  # not empty, or already gone: the file itself is removed either way
+
+
 class Cleanup:
-    def __init__(self, auth, playback, *, root=ROOT):
+    def __init__(self, auth, playback, *, root=ROOT, present=lambda: False):
+        """`present` says whether the library itself is mounted; without it nothing counts as gone."""
         self.auth, self.queue = auth, auth.queue
-        self.root, self.playback = root, playback
+        self.root, self.playback, self.present = root, playback, present
         self.pending = {}
         self.lock = threading.Lock()
 
@@ -75,11 +118,37 @@ class Cleanup:
 
     def items(self, request):
         self.auth.authorize(request, "cleanup")
+        self.sweep()
         with self.queue._connection() as db:
             rows = db.execute("""SELECT job_id,source,relative FROM temporary_files
                                  JOIN jobs ON id=job_id WHERE removed IS NULL
                                  AND state='imported' ORDER BY seq,source""").fetchall()
         return [dict(row, **self._status(row["relative"])) for row in rows]
+
+    def sweep(self):
+        """Record as removed every placed file that is no longer in the tree; True when there was one.
+        Reads the library, so it is called when a request or an import needs the answer, never on a timer."""
+        with self.queue._connection() as db:
+            rows = db.execute("""SELECT job_id,source,relative FROM temporary_files
+                                 JOIN jobs ON id=job_id WHERE removed IS NULL
+                                 AND state='imported'""").fetchall()
+        if not rows or not self.present():
+            return False
+        gone = [row for row in rows if _absent(self.root, row["relative"])]
+        # Asked again: a library unmounted during the walk would make every file look gone.
+        if not gone or not self.present():
+            return False
+        with self.queue._write() as db:
+            for row in gone:
+                self._removed(db, row["job_id"], row["source"])
+        return True
+
+    def _removed(self, db, job_id, source):
+        db.execute("""UPDATE temporary_files SET removed=? WHERE job_id=? AND source=?
+                      AND removed IS NULL""", (self.queue.clock(), job_id, source))
+        db.execute("""UPDATE jobs SET cleared=1 WHERE id=? AND NOT EXISTS
+                      (SELECT 1 FROM temporary_files WHERE job_id=? AND removed IS NULL)""",
+                   (job_id, job_id))
 
     def _lookup(self, db, job_id, source):
         row = db.execute("""SELECT relative,device,inode,size,mtime,ctime FROM temporary_files
@@ -123,8 +192,5 @@ class Cleanup:
                     raise Conflict("Import changed")
                 os.unlink(name, dir_fd=parent)
                 os.fsync(parent)
-            db.execute("UPDATE temporary_files SET removed=? WHERE job_id=? AND source=?",
-                       (self.queue.clock(), job_id, source))
-            db.execute("""UPDATE jobs SET cleared=1 WHERE id=? AND NOT EXISTS
-                          (SELECT 1 FROM temporary_files WHERE job_id=? AND removed IS NULL)""",
-                       (job_id, job_id))
+            self._removed(db, job_id, source)
+        _prune(self.root, expected[0])

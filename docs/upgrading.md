@@ -82,3 +82,8 @@ rows or the `DEVICE_APPROVAL` setting, so a device allowed without a token is un
 the sign-in form; such a device is still in the owner's device list and can be revoked there, and a
 device revoked there stays revoked. When the newer image runs again, the other devices are known again
 and an item that was held is still held, unless its 24 hours have passed.
+
+Release 0.3.0 leaves the schema at 7 and adds no setting. To let the owner remove files from the page, mount
+a playback report ([configuration.md](configuration.md#playback-reports)); without it nothing else changes. The
+first time the owner opens the Watch Later list, files that were deleted from the library earlier are recorded
+as removed. After a rollback those records stay, as if the inbox had removed the files itself.
