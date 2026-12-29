@@ -305,6 +305,19 @@ class PageTables(unittest.TestCase):
                 self.assertTrue(label and label != state and len(label) <= 30, label)
                 self.assertTrue(advice == "" or (advice.endswith(".") and len(advice) <= 120), advice)
 
+    def test_a_decided_job_has_its_own_words_in_the_states_that_can_be_decided(self):
+        # server._shown says "decided" for these two states only; the page needs words for exactly them.
+        decided, states = table("DECIDED"), table("STATES")
+        shown = {state for state in db.STATES
+                 if server._shown({"id": "J", "state": state, "cleared": 0, "title_hint": None,
+                                   "review_action": "release"})["decided"]}
+        self.assertEqual(set(decided), shown)
+        for state, (label, advice) in decided.items():
+            with self.subTest(state=state):
+                self.assertTrue(label != states[state][0] and len(label) <= 30, label)
+                self.assertTrue(advice.endswith(".") and len(advice) <= 120, advice)
+                self.assertNotIn("owner", advice)  # nobody is asked for anything
+
     def test_every_job_code_has_a_sentence(self):
         reasons, codes = table("REASONS"), job_codes()
         self.assertGreater(len(codes), 50)  # the scan itself still finds the codes

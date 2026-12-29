@@ -2,6 +2,25 @@
 
 All notable changes to this project are listed here.
 
+## 0.3.1 (2026-12-29)
+
+### Fixed
+
+- A job that is already accepted no longer looks as if it waits for the owner. Between the decision (the
+  owner's, or the inbox's own with `IMPORT_AUTO_ACCEPT`) and the move to the library the inbox reads the
+  whole file again, minutes for a large one. Meanwhile the page said "Needs a check" and "The owner must
+  confirm the suggested names", and offered Inspect, which the server refuses then. It now says "Accepted,
+  checking the file" (or "Scanning again" for a quarantine the owner released) and offers no Inspect.
+
+### Added
+
+- Jobs have a field `decided` in `GET /api/v1/jobs` and `GET /api/v1/jobs/<id>`: `true` in that time, else
+  `false`. An addition to version 1 of the interface; it tells that a decision exists, not what it is.
+
+### Upgrading
+
+- No schema change and no new setting. The engine and the client are unchanged.
+
 ## 0.3.0 (2026-12-26)
 
 ### Added

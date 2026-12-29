@@ -124,10 +124,12 @@ def _body(stream, length):
 
 
 def _shown(row, titles=None):
-    """A job as the API shows it: the PUBLIC columns, whether its source may be submitted again, and,
-    only when `titles` is given (the owner's own session), its title."""
+    """A job as the API shows it: the PUBLIC columns, whether its source may be submitted again, whether
+    a decision on its review is recorded but not carried out yet, and, only when `titles` is given (the
+    owner's own session), its title. The decision itself may hold a title, so only its existence is told."""
     job = dict(row)
     job["forgotten"] = bool(job.pop("cleared"))
+    job["decided"] = job.pop("review_action") is not None and job["state"] in {"review", "quarantine"}
     del job["title_hint"]
     if titles is not None:
         job["title"] = titles[job["id"]]
@@ -315,7 +317,7 @@ class Jobs:
             if method == "GET" and not action:
                 name = self.auth.authorize(request, "details")
                 with self.queue._connection() as db:
-                    row = db.execute(f"SELECT {PUBLIC},cleared,title_hint FROM jobs WHERE id=?",
+                    row = db.execute(f"SELECT {PUBLIC},cleared,title_hint,review_action FROM jobs WHERE id=?",
                                      (job_id,)).fetchone()
                     if not row:
                         raise KeyError
@@ -344,7 +346,7 @@ class Jobs:
             raise ValueError
         with self.queue._connection() as db:
             rows = db.execute(f"""
-                SELECT {PUBLIC},cleared,title_hint FROM jobs WHERE (? IS NULL OR state=?)
+                SELECT {PUBLIC},cleared,title_hint,review_action FROM jobs WHERE (? IS NULL OR state=?)
                 ORDER BY seq DESC LIMIT ?
             """, (state, state, int(limit))).fetchall()
             # The owner alone gets titles (invariant 4), with one more query for the whole page.
