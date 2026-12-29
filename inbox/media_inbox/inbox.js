@@ -21,6 +21,13 @@ const STATES = {
   "cancelled": ["Cancelled", ""],
   "imported": ["In the library", ""]
 };
+// The same for a review or quarantine whose decision is recorded ("decided") and not carried out yet: by the
+// owner, or by the inbox itself where it accepts single videos. Nobody has to do anything, and until the
+// files are checked again the server refuses to inspect it.
+const DECIDED = {
+  "review": ["Accepted, checking the file", "The inbox checks the file again before adding it. A large file takes a few minutes."],
+  "quarantine": ["Scanning again", "The inbox scans the files again. Nothing to do."]
+};
 // Why a job failed or waits for a check (last_error_code and review_reason): one sentence each.
 const REASONS = {
   "retry-exhausted": "Eight attempts failed. Retry later, or check the link.",
@@ -148,6 +155,7 @@ const INBOX_PAUSED = ["paused-by-inbox"];
 const FORGET = ["imported"];
 const unchecked = job => ["review", "quarantine"].includes(job.state) &&
   (!job.review_reason || SET_ASIDE.includes(job.review_reason));
+const decided = job => job.decided === true && Boolean(entry(DECIDED, job.state));
 const inboxPaused = job => job.state === "paused" && INBOX_PAUSED.includes(job.last_error_code);
 const allowed = (action, job) => CONTROLS[action].includes(job.state) || (action === "cancel" && unchecked(job)) ||
   (action === "pause" && inboxPaused(job));
@@ -155,6 +163,7 @@ const allowed = (action, job) => CONTROLS[action].includes(job.state) || (action
 const entry = (table, code) => typeof code === "string" && Object.prototype.hasOwnProperty.call(table, code) ?
   table[code] : undefined;
 const stateLabel = state => (entry(STATES, state) || [state])[0];
+const jobLabel = job => decided(job) ? DECIDED[job.state][0] : stateLabel(job.state);
 const $ = id => document.getElementById(id);
 let owner = false, generation = 0, tab = "queue", paused = false;
 // The person chose the sign-in form over the first-item form; it lasts for the visit.
@@ -447,15 +456,16 @@ async function choose(job) {
 // What happened in plain words, with the codes kept as small text a person can quote.
 function explain(parent, job) {
   const help = unchecked(job) ? "It was set aside before its files could be checked. Cancel it, then add it again if you still want it."
-    : inboxPaused(job) ? "" : (entry(STATES, job.state) || ["", ""])[1];
+    : inboxPaused(job) ? "" : (entry(decided(job) ? DECIDED : STATES, job.state) || ["", ""])[1];
   if (help) node(parent, "p", help);
   const code = job.review_reason || job.last_error_code;
-  if (code) node(parent, "p", entry(REASONS, code) || code).title = code;
+  // The reason of a decided review asks for the decision that was made: only the small text keeps it.
+  if (code && !decided(job)) node(parent, "p", entry(REASONS, code) || code).title = code;
   node(parent, "small", [job.id, job.state, code].filter(Boolean).join(" · "));
 }
 function card(job) {
   const box = node($("jobs"), "article");
-  const line = `${job.category_hint || "auto"} · ${job.provider} · ${stateLabel(job.state)}`;
+  const line = `${job.category_hint || "auto"} · ${job.provider} · ${jobLabel(job)}`;
   // The server sends a title to the owner alone. It is text, never markup; without one the line leads.
   if (typeof job.title === "string" && job.title) {
     node(box, "h3", job.title);
@@ -481,7 +491,7 @@ function card(job) {
     button(actions, "Cancel", () => {
       if (confirm("Cancel job and remove its partial download?")) return changed(`jobs/${job.id}/cancel`);
     }, true);
-  if (owner && ["review","quarantine"].includes(job.state) && !unchecked(job)) button(actions, "Inspect", () => inspect(job));
+  if (owner && ["review","quarantine"].includes(job.state) && !unchecked(job) && !decided(job)) button(actions, "Inspect", () => inspect(job));
   if (owner && job.state === "pending-selection") button(actions, "Choose file", () => choose(job));
   if (owner && FORGET.includes(job.state) && !job.forgotten)
     button(actions, "Forget", () => {

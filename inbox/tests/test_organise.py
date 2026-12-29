@@ -107,6 +107,58 @@ class ReviewTests(Fixture, unittest.TestCase):
         self.assertEqual(self.q.get(self.jid)["state"], "imported")
         self.assertEqual([p.stem for p in self.temp.rglob("*.mkv")], ["Watch Later " + self.jid[-8:]])
 
+    def shown(self, who=None):
+        """The job in the list and by itself: both must tell the same about its decision."""
+        code, body = self.api.handle(who or self.owner, "GET", "/api/v1/jobs/" + self.jid)
+        self.assertEqual(code, 200)
+        code, listed = self.api.handle(who or self.owner, "GET", "/api/v1/jobs")
+        self.assertEqual(code, 200)
+        self.assertEqual([job["decided"] for job in listed["jobs"] if job["id"] == self.jid], [body["decided"]])
+        self.assertNotIn("review_action", body)
+        return body["state"], body["decided"]
+
+    def inspect(self):
+        return self.api.handle(self.owner, "POST", f"/api/v1/jobs/{self.jid}/inspect")[0]
+
+    def test_a_job_accepted_by_the_inbox_is_shown_as_decided_until_it_is_placed(self):
+        self.worker.auto = True
+        self.complete(label="North Wind 2012")
+        self.assertEqual(self.q.get(self.jid)["review_reason"], "confirmation-required")
+        self.assertEqual(self.shown(), ("review", True))
+        self.assertEqual(self.shown(self.device), ("review", True))
+        self.assertEqual(self.inspect(), 409)  # so the page offers no Inspect
+        self.worker.tick()
+        self.assertEqual(self.shown(), ("organising", False))
+        self.worker.tick()
+        self.assertEqual(self.shown(), ("imported", False))
+
+    def test_a_job_is_decided_from_the_owners_word_until_it_is_carried_out(self):
+        self.complete()
+        self.assertEqual(self.shown(), ("review", False))
+        self.assertEqual(self.inspect(), 200)
+        self.post("fix", {"title": "North Wind", "year": 2012}, 202)
+        self.assertEqual(self.shown(), ("review", True))
+        self.assertEqual(self.inspect(), 409)
+        # The file changed after the decision: the job waits for the owner again and can be inspected.
+        path = self.root / "review" / self.jid / "media.mkv"
+        copy = path.with_name("copy.mkv")
+        copy.write_bytes(path.read_bytes())
+        copy.replace(path)
+        self.worker.tick()
+        self.assertEqual(self.q.get(self.jid)["review_reason"], "changed")
+        self.assertEqual(self.shown(), ("review", False))
+        self.assertEqual(self.inspect(), 200)
+
+    def test_a_released_quarantine_is_decided_until_it_is_scanned(self):
+        self.complete("run.exe")
+        self.assertEqual(self.shown(), ("quarantine", False))
+        self.post("release", {}, 202)
+        self.assertEqual(self.shown(), ("quarantine", True))
+        self.assertEqual(self.inspect(), 409)
+        self.worker.tick()
+        self.assertEqual(self.shown(), ("quarantine", False))
+        self.assertEqual(self.inspect(), 200)
+
     def test_auto_keeps_a_recognisable_name_from_the_provider_label(self):
         self.worker.auto = True
         self.complete(label="Paper Lantern Harbor [2019] {Remux}: Director's Cut!")

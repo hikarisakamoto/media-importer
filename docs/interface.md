@@ -300,7 +300,10 @@ A job is shown with these fields: `id`, `state`, `created_at`, `updated_at`, `ca
 `forgotten`: `true` once the job no longer holds its source, because the owner forgot it
 (`POST /api/v1/jobs/<id>/forget`) or all its files were removed (see
 [Removing placed files](#removing-placed-files)), otherwise
-`false`. The states are listed in [architecture.md](architecture.md#the-queue).
+`false`. `decided` is `true` while a job in `review` or `quarantine` has a recorded decision that the
+organiser has not carried out yet: the owner's `fix` or `release`, or the inbox's own where
+`IMPORT_AUTO_ACCEPT` is on. Nobody has to act on such a job, whatever its `review_reason` says; the files
+are read in full again first, which takes minutes for a large one. The states are listed in [architecture.md](architecture.md#the-queue).
 
 For the owner's own session alone, a job also has `title`: its name in the library once it has a plan
 or a placed file (the file name without extension for one video, the top folder for several), else the
@@ -419,7 +422,7 @@ All four routes are for the owner. `<id>` is a job in `review` or `quarantine`.
 ### `POST /api/v1/jobs/<id>/inspect`
 
 No body. Lists the held files: `200 {"items":[{"name","role","size","confirm"}]}`. `confirm` is present
-for each file that may be removed, and is valid for 60 seconds.
+for each file that may be removed, and is valid for 60 seconds. `409` while the job is `decided`.
 
 ```sh
 curl -s -b cookies.txt -X POST https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/inspect \

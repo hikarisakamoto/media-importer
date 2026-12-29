@@ -117,6 +117,7 @@ async function fixture({requestId, request}) {
         if (!name || request.method !== "POST" || request.hasPostData) errors.push("unsafe match lookup");
         data = {limited:true, files:matchFiles};
         break;
+      case "/api/v1/request": responseCode = 404; data = {error:"not-found"}; break;  // DEVICE_APPROVAL=off
       case "/api/v1/setup":
         responseCode = setupStatus;
         if (setupStatus !== 201) data = {error:"account-request-denied"};
@@ -346,6 +347,9 @@ try {
     {id:"R1", state:"review", provider:"direct", review_reason:"sample"},
     {id:"D1", state:"review", provider:"direct", review_reason:"dispatch-refused"},
     {id:"P1", state:"review", provider:"direct", review_reason:"placement-failed"},
+    {id:"Y1", state:"review", provider:"direct", review_reason:"confirmation-required", decided:true},
+    {id:"Y2", state:"quarantine", provider:"direct", review_reason:"executable", decided:true},
+    {id:"Y3", state:"review", provider:"direct", review_reason:"confirmation-required", decided:false},
     {id:"H1", state:"paused", provider:"direct", last_error_code:"paused-by-inbox"},
     {id:"G1", state:"imported", provider:"direct", forgotten:true},
     {id:"U1", state:"teleporting", provider:"direct", last_error_code:"cosmic-ray"},
@@ -355,7 +359,9 @@ try {
   const cards = await js(`[...$("jobs").children].map(a => ({head:a.querySelector("h3").textContent,
     small:a.querySelector("small").textContent, text:a.textContent,
     reason:[...a.querySelectorAll("p[title]")].map(p => [p.title, p.textContent])}))`);
-  const labels = await js(`STATES`);
+  const labels = await js(`STATES`), decidedLabels = await js(`DECIDED`);
+  // A decision is recorded and the inbox is carrying it out: other words, no reason asking for it, no Inspect.
+  const decided = job => job.decided === true;
   // A review set aside before its files were checked has no snapshot: no reason, or one the server gives
   // through Queue.review_dispatch (inbox/tests/test_page.py ties this list to the server).
   const setAside = job => ["review", "quarantine"].includes(job.state) &&
@@ -364,10 +370,13 @@ try {
   const inboxPaused = job => job.state === "paused" && job.last_error_code === "paused-by-inbox";
   jobList.forEach((job, n) => {
     const shown = cards[n], code = job.review_reason || job.last_error_code;
-    assert.equal(shown.head, `auto · direct · ${labels[job.state]?.[0] ?? job.state}`, job.id);
+    assert.equal(shown.head, `auto · direct · ${(decided(job) ? decidedLabels : labels)[job.state]?.[0] ?? job.state}`, job.id);
     assert.equal(shown.small, [job.id, job.state, code].filter(Boolean).join(" · "), job.id);
-    if (labels[job.state]?.[1] && !setAside(job)) assert.equal(shown.text.includes(labels[job.state][1]), !inboxPaused(job), job.id);
-    assert.deepEqual(shown.reason, code ? [[code, {"retry-exhausted":"Eight attempts failed. Retry later, or check the link.",
+    if (labels[job.state]?.[1] && !setAside(job))
+      assert.equal(shown.text.includes(labels[job.state][1]), !inboxPaused(job) && !decided(job), job.id);
+    if (decided(job)) assert.ok(shown.text.includes(decidedLabels[job.state][1]), job.id);
+    assert.deepEqual(shown.reason, code && !decided(job) ? [[code, {"retry-exhausted":"Eight attempts failed. Retry later, or check the link.",
+      "confirmation-required":"The owner must confirm the suggested names.",
       sample:"This looks like a short sample, not the full video.", "cosmic-ray":"cosmic-ray",
       "dispatch-refused":"The download could not be started safely.",
       "placement-failed":"Adding to the library kept failing. The owner can fix the title, confirm again or delete it.",
@@ -383,11 +392,12 @@ try {
   jobList.forEach((job, n) => assert.deepEqual(offers[n], [
     ...({downloading:["Pause"], paused:inboxPaused(job) ? ["Pause", "Resume"] : ["Resume"], failed:["Retry"]}[job.state] ?? []),
     ...(cancellable.includes(job.state) || setAside(job) ? ["Cancel"] : []),
-    ...(held(job) && !setAside(job) ? ["Inspect"] : []),
+    ...(held(job) && !setAside(job) && !decided(job) ? ["Inspect"] : []),
     ...(job.state === "pending-selection" ? ["Choose file"] : []),
     ...(job.state === "imported" && !job.forgotten ? ["Forget"] : [])], `${job.id} ${job.state}`));
   assert.ok((await cardText("G1")).includes("Forgotten. The same link can be added again."));
   assert.deepEqual(["D1", "P1"].map(id => offers[jobList.findIndex(job => job.id === id)]), [["Cancel"], ["Inspect"]]);
+  assert.deepEqual(["Y1", "Y2", "Y3"].map(id => offers[jobList.findIndex(job => job.id === id)]), [[], [], ["Inspect"]]);
   assert.ok((await cardText("D1")).includes("set aside before its files could be checked"));
   {
     const n = jobList.findIndex(inboxPaused), before = requests.length;
