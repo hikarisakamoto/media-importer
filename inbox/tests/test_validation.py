@@ -84,6 +84,11 @@ class ValidationTests(unittest.TestCase):
         cut(j / "valid.mkv", j / "cut.mkv", 0.5)
         cut(j / "valid.mkv", j / "cut90.mkv", 0.9)
         cut(j / "valid.ts", j / "cut.ts", 0.5)
+        # Sound that runs on after the last picture, as in many film releases, and one with hardly any picture.
+        for name, seconds in (("sound-runs-on.mkv", 40), ("sound-runs-on.mp4", 40), ("mostly-sound.mkv", 20)):
+            ffmpeg("-f", "lavfi", "-i", f"testsrc2=size=160x90:rate=10:duration={seconds}",
+                   "-f", "lavfi", "-i", "sine=duration=44", "-c:v", "mpeg4", "-c:a", "aac", str(j / name))
+        cut(j / "sound-runs-on.mkv", j / "sound-runs-on-cut.mkv", 0.8)
         damage(j / "valid.mkv", j / "tail-damaged.mkv", -40000, 40000)
         damage(j / "valid.ts", j / "tail-damaged.ts", -60000, 60000)
         damage(j / "valid.mkv", j / "head-damaged.mkv", 8192, 60000)
@@ -166,6 +171,30 @@ class ValidationTests(unittest.TestCase):
         self.assertReason({"head", "tail"}, "cut90.mkv")
         # Known limitation: a cut transport stream is a valid shorter stream.
         self.assertReason(None, "cut.ts")
+
+    def test_sound_that_outlasts_the_picture_is_not_a_damaged_end(self):
+        for name in ("sound-runs-on.mkv", "sound-runs-on.mp4"):
+            with self.subTest(name=name):
+                result = self.assertReason(None, name)
+                self.assertGreater(result.duration, 43)          # the container's: its longest track
+
+    def test_a_cut_file_whose_sound_ran_on_is_still_held(self):
+        self.assertReason({"head", "tail"}, "sound-runs-on-cut.mkv")
+
+    def test_a_picture_far_shorter_than_the_file_is_held(self):
+        result = self.assertReason("tail", "mostly-sound.mkv")
+        self.assertEqual(result.sha256, digest(self.job / "mostly-sound.mkv"))  # read whole: the owner may add it
+
+    def test_the_length_of_the_picture(self):
+        def picture(duration=100.0, **video):
+            return validation._picture(video, duration)
+        self.assertEqual(picture(duration=8797.76, tags={"DURATION": "02:26:12.431000000"}), 8772.431)
+        self.assertEqual(picture(tags={"DURATION-eng": "00:01:35.500000000"}), 95.5)
+        self.assertEqual(picture(duration=100.0, tags={"DURATION": "N/A"}), 100.0)
+        self.assertEqual(validation._picture({"duration": "96.000000"}, 100.0), 96.0)
+        for text in ("", "nan", "inf", "-5", "0", "00:00:10.0", "00:02:00.0", "1:35", "a:b:c", "1:2:3:4", None):
+            with self.subTest(text=text):  # not a length, longer than the file, or far too short
+                self.assertEqual(picture(tags={"DURATION": text}), 100.0)
 
     def test_damaged_tail_same_size(self):
         self.assertReason({"head", "tail"}, "tail-damaged.mkv")

@@ -2,8 +2,9 @@ import io
 import json
 import secrets
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from media_inbox import validation
 from media_inbox.aria2 import Driver
 from media_inbox.auth import Auth, Request
 from media_inbox.inputs import Inputs
@@ -286,6 +287,93 @@ class ReviewTests(Fixture, unittest.TestCase):
         with self.q._connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM events WHERE to_state='imported'").fetchone()[0], 2)
 
+    def hold(self, reason="tail"):
+        """A finished single video that the probes hold for `reason`."""
+        with self.probes(reason):
+            self.complete(label="North Wind 2012")
+        self.assertEqual(self.held(self.jid), ("review", reason, None))
+
+    def probes(self, reason):
+        return patch.object(validation, "_check", lambda *args: validation.Validation(reason))
+
+    def test_a_second_look_adds_a_file_that_now_passes(self):
+        self.worker.auto = True
+        self.hold()
+        self.post("recheck", {}, 202, self.device)
+        self.post("recheck", {}, 202, self.device)               # pressed twice: still one look
+        self.assertEqual(self.shown(self.device), ("review", True))
+        self.restart()
+        self.worker.auto = True
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual(self.q.get(self.jid)["state"], "imported")
+        self.assertEqual(self.library(), ["North Wind 2012/North Wind 2012.mkv"])
+        self.post("recheck", {}, 409, self.device)
+
+    def test_a_second_look_that_fails_holds_the_file_again(self):
+        self.worker.auto = True
+        self.hold()
+        self.post("recheck", {}, 202)
+        with self.probes("tail"):
+            self.worker.tick()
+        self.assertEqual(self.held(self.jid), ("review", "tail", None))
+        self.assertEqual(self.library(), [])
+
+    def test_a_second_look_waits_for_the_owner_where_the_inbox_accepts_nothing_by_itself(self):
+        self.hold()
+        self.post("recheck", {}, 202, self.device)
+        self.worker.tick()
+        self.assertEqual(self.held(self.jid), ("review", "title", None))
+
+    def test_a_second_look_is_refused_where_it_changes_nothing(self):
+        self.complete()
+        self.assertEqual(self.held(self.jid), ("review", "title", None))
+        self.post("recheck", {}, 409)
+        self.complete("run.exe", name="other.mkv")
+        self.post("recheck", {}, 409)                            # quarantine
+
+    def test_a_second_look_takes_no_title(self):
+        self.hold()
+        self.post("recheck", {"title": "North Wind"}, 422)
+        self.assertEqual(self.held(self.jid), ("review", "tail", None))
+
+    def test_the_owner_alone_adds_a_doubtful_file_anyway(self):
+        self.hold()
+        fix = {"title": "North Wind", "year": 2012, "anyway": "tail"}
+        self.post("fix", fix, 403, self.device)
+        for invalid in ({"anyway": "tail"}, {"confirm": True, "anyway": "tail"}, fix | {"anyway": True},
+                        fix | {"anyway": "probe"}, fix | {"anyway": "size"}, fix | {"anyway": ["tail"]}):
+            self.post("fix", invalid, 422)
+        self.post("fix", fix | {"anyway": "head"}, 409)          # not the reason the file is held for
+        with self.probes("tail"):
+            self.post("fix", {"title": "North Wind"}, 202)       # a title alone does not waive the check
+            self.worker.tick()
+            self.assertEqual(self.held(self.jid), ("review", "tail", None))
+            self.post("fix", fix, 202)
+            self.restart()
+            self.worker.tick()
+            self.worker.tick()
+        self.assertEqual(self.library(), ["North Wind (2012)/North Wind (2012).mkv"])
+
+    def test_anyway_waives_one_reason_alone(self):
+        self.hold()
+        fix = {"title": "North Wind", "anyway": "tail"}
+        self.post("fix", fix, 202)
+        with self.probes("head"):
+            self.worker.tick()
+        self.assertEqual(self.held(self.jid), ("review", "head", None))
+        self.assertEqual(self.library(), [])
+
+    def test_anyway_does_not_cover_a_file_that_changed(self):
+        self.hold()
+        path = self.root / "review" / self.jid / "media.mkv"
+        path.write_bytes(path.read_bytes()[:-1] + b"x")
+        self.post("fix", {"title": "North Wind", "anyway": "tail"}, 202)
+        with self.probes("tail"):
+            self.worker.tick()
+        self.assertEqual(self.held(self.jid), ("review", "changed", None))
+        self.assertEqual(self.library(), [])
+
     def test_quarantine_cannot_be_bypassed(self):
         self.complete("run.exe")
         self.post("release", {}, 403, self.device)
@@ -308,7 +396,6 @@ class ReviewTests(Fixture, unittest.TestCase):
         self.assertFalse(list(self.temp.iterdir()))
 
     def test_move_before_commit_and_maintenance(self):
-        from unittest.mock import patch
         from media_inbox import organise
         move = organise._move
 

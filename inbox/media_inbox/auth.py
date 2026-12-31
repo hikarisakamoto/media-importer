@@ -12,7 +12,7 @@ from .db import Queue
 LIFETIME = 30 * 86400
 COOKIE = "__Host-inbox"
 DEVICE_ACTIONS = frozenset({"submit", "list", "details", "pause", "resume", "retry",
-                            "cancel", "status"})
+                            "cancel", "recheck", "status"})
 OWNER_ACTIONS = DEVICE_ACTIONS | {"fix", "release", "write-limits", "imports", "devices", "cleanup", "provider"}
 
 

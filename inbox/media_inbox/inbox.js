@@ -28,6 +28,8 @@ const DECIDED = {
   "review": ["Accepted, checking the file", "The inbox checks the file again before adding it. A large file takes a few minutes."],
   "quarantine": ["Scanning again", "The inbox scans the files again. Nothing to do."]
 };
+// A second look at a file the video check held ("decided", with a reason in RECHECK).
+const CHECKING = ["Checking again", "The inbox reads the whole file again. A large file takes a few minutes."];
 // Why a job failed or waits for a check (last_error_code and review_reason): one sentence each.
 const REASONS = {
   "retry-exhausted": "Eight attempts failed. Retry later, or check the link.",
@@ -65,8 +67,8 @@ const REASONS = {
   "probe": "The video could not be checked.",
   "stream": "No video picture was found in the file.",
   "duration": "The video length could not be read.",
-  "head": "The start of the video is damaged or missing.",
-  "tail": "The end of the video is damaged or missing.",
+  "head": "The start of the video could not be read. It may be damaged.",
+  "tail": "The picture seems to stop before the end. The file may be cut short.",
   "sample": "This looks like a short sample, not the full video.",
   "timeout": "Checking the video took too long.",
   "unverified-size": "The size could not be confirmed.",
@@ -148,6 +150,10 @@ const CONTROLS = {
 };
 // Review reasons the server gives without a snapshot of the files (Queue.review_dispatch).
 const SET_ASIDE = ["dispatch-refused"];
+// Review reasons of the video check that a second look may change (organise.RECHECK), offered as Check again
+// to anyone, and those the owner may set aside (organise.ANYWAY). test_page.py checks both.
+const RECHECK = ["probe", "stream", "duration", "head", "tail", "timeout"];
+const ANYWAY = ["duration", "head", "tail"];
 // The code of a paused job the inbox paused itself (Queue.hold). It resumes by itself; Pause keeps it paused.
 const INBOX_PAUSED = ["paused-by-inbox"];
 // The states in which the server lets the owner forget a job (POST jobs/<id>/forget): its source may then
@@ -156,6 +162,11 @@ const FORGET = ["imported"];
 const unchecked = job => ["review", "quarantine"].includes(job.state) &&
   (!job.review_reason || SET_ASIDE.includes(job.review_reason));
 const decided = job => job.decided === true && Boolean(entry(DECIDED, job.state));
+const held = job => ["review", "quarantine"].includes(job.state) && !unchecked(job) && !decided(job);
+const recheckable = job => job.state === "review" && RECHECK.includes(job.review_reason);
+const waivable = job => job.state === "review" && ANYWAY.includes(job.review_reason);
+// Only the owner can move these on (Inspect, Choose file).
+const ownerOnly = job => held(job) || job.state === "pending-selection";
 const inboxPaused = job => job.state === "paused" && INBOX_PAUSED.includes(job.last_error_code);
 const allowed = (action, job) => CONTROLS[action].includes(job.state) || (action === "cancel" && unchecked(job)) ||
   (action === "pause" && inboxPaused(job));
@@ -163,7 +174,21 @@ const allowed = (action, job) => CONTROLS[action].includes(job.state) || (action
 const entry = (table, code) => typeof code === "string" && Object.prototype.hasOwnProperty.call(table, code) ?
   table[code] : undefined;
 const stateLabel = state => (entry(STATES, state) || [state])[0];
-const jobLabel = job => decided(job) ? DECIDED[job.state][0] : stateLabel(job.state);
+// The words of a recorded decision: of a second look, or of an accepted or released job.
+const decision = job => recheckable(job) ? CHECKING : DECIDED[job.state];
+const jobLabel = job => decided(job) ? decision(job)[0] : stateLabel(job.state);
+// What the person looking at a held job can do now, by the names of the buttons they are given.
+function nextStep(job) {
+  if (job.state === "pending-selection") return owner ? "The torrent has several files. Press Choose file and pick the one to download." :
+    "The torrent has several files. The owner picks one: sign in as owner to do it here.";
+  const check = recheckable(job) ? "Press Check again: if the file passes, it moves on by itself. " : "";
+  if (!owner) return check + (check ? `If it is held again, sign in as owner to ${waivable(job) ? "add it anyway or " : ""}delete it.` :
+    "Only the owner can move it on: sign in as owner to do it here.");
+  if (job.state === "quarantine") return "Press Inspect to see the files, delete them or scan them again.";
+  if (waivable(job)) return check + "If it is held again, press Add anyway or delete.";
+  if (check) return check + "If it is held again, press Inspect to delete it.";
+  return "Press Inspect to see the files, give a title or delete them.";
+}
 const $ = id => document.getElementById(id);
 let owner = false, generation = 0, tab = "queue", paused = false;
 // The person chose the sign-in form over the first-item form; it lasts for the visit.
@@ -400,8 +425,14 @@ function correction(parent, path, job) {
     node(parent, "p", "A title won’t fix this. Try a direct link ending in .mp4 or .mkv, or select the video file in TorBox. You can delete the staged file here.");
     return;
   }
+  const anyway = waivable(job);
+  if (recheckable(job) && !anyway) {
+    node(parent, "p", "A title won’t fix this. Close this and press Check again, or delete the staged file here.");
+    return;
+  }
   const form = node(parent, "form");
-  node(form, "h3", "Confirm for Watch Later");
+  node(form, "h3", anyway ? "Add it anyway" : "Confirm for Watch Later");
+  if (anyway) node(form, "p", "The file goes to Watch Later as it is. Play it there, and remove it if it is damaged.");
   const fields = {};
   for (const key of ["title","year","season","episode"]) {
     const input = node(node(form, "label", key), "input");
@@ -410,13 +441,17 @@ function correction(parent, path, job) {
     input.autocomplete = "off";
     fields[key] = input;
   }
+  // The name the inbox would suggest: the owner may change it.
+  if (typeof job.title === "string") fields.title.value = job.title;
   node(form, "small", "Movie: optional year. Series: season and episode.");
-  node(form, "button", "Import with this title");
+  node(form, "button", anyway ? "Add anyway" : "Import with this title");
   bind(form, "submit", () => {
     const data = {title:fields.title.value.trim()};
     for (const key of ["year","season","episode"]) {
       if (fields[key].value) data[key] = fields[key].valueAsNumber;
     }
+    // The reason this person saw: the server refuses if the file is by now held for another one.
+    if (anyway) data.anyway = job.review_reason;
     if (confirm("Import this file and matching subtitles into Watch Later?")) return changed(path+"fix", data);
   });
   if (job.review_reason === "confirmation-required")
@@ -429,7 +464,7 @@ async function inspect(job) {
   const {items} = await api(path+"inspect", null);
   panel.replaceChildren();
   node(panel, "h2", stateLabel(job.state));
-  explain(panel, job);
+  explain(panel, job, false);  // the buttons nextStep names are on the card, behind this dialog
   for (const item of items) {
     node(panel, "p", `${item.name} · ${item.role} · ${size(item.size)}`);
     if (item.confirm) button(panel, "Delete staged file", () => {
@@ -454,13 +489,14 @@ async function choose(job) {
   $("modal").showModal();
 }
 // What happened in plain words, with the codes kept as small text a person can quote.
-function explain(parent, job) {
+function explain(parent, job, steps = true) {
   const help = unchecked(job) ? "It was set aside before its files could be checked. Cancel it, then add it again if you still want it."
-    : inboxPaused(job) ? "" : (entry(decided(job) ? DECIDED : STATES, job.state) || ["", ""])[1];
+    : inboxPaused(job) || ownerOnly(job) ? "" : (decided(job) ? decision(job) : entry(STATES, job.state) || ["", ""])[1];
   if (help) node(parent, "p", help);
   const code = job.review_reason || job.last_error_code;
   // The reason of a decided review asks for the decision that was made: only the small text keeps it.
   if (code && !decided(job)) node(parent, "p", entry(REASONS, code) || code).title = code;
+  if (steps && ownerOnly(job)) node(parent, "p", nextStep(job));
   node(parent, "small", [job.id, job.state, code].filter(Boolean).join(" · "));
 }
 function card(job) {
@@ -491,7 +527,9 @@ function card(job) {
     button(actions, "Cancel", () => {
       if (confirm("Cancel job and remove its partial download?")) return changed(`jobs/${job.id}/cancel`);
     }, true);
-  if (owner && ["review","quarantine"].includes(job.state) && !unchecked(job) && !decided(job)) button(actions, "Inspect", () => inspect(job));
+  if (held(job) && recheckable(job)) button(actions, "Check again", () => changed(`jobs/${job.id}/recheck`));
+  if (owner && held(job)) button(actions, waivable(job) ? "Add anyway or delete" : "Inspect", () => inspect(job));
+  if (!owner && ownerOnly(job)) button(actions, "Sign in as owner", becomeOwner);
   if (owner && job.state === "pending-selection") button(actions, "Choose file", () => choose(job));
   if (owner && FORGET.includes(job.state) && !job.forgotten)
     button(actions, "Forget", () => {
@@ -713,14 +751,15 @@ bind($("login"), "submit", async () => {
   await start();
 });
 bind($("logout"), "click", async () => { await api("logout", null); reset(); await begin(); });
-// The owner on a device that is known by itself: its session ends, then the password form.
-bind($("ownerin"), "click", async () => {
+// The owner on another device's session: it ends, then the password form.
+async function becomeOwner() {
   try { await api("logout", null); }
   catch (error) { if (!(error instanceof Failure) || error.status !== 401) throw error; }
   signIn = true;
   asking = false;
   reset();
-});
+}
+bind($("ownerin"), "click", becomeOwner);
 bind($("signin"), "click", async () => { signIn = true; await door(); });
 bind($("ask"), "submit", async () => {
   const text = $("first").value.trim();

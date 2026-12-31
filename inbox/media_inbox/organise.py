@@ -38,10 +38,23 @@ def _move(root, jid, area, target):
         os.close(src)
 
 
+# Reasons of the video probes that a second look may change: the disk was slow, or the inbox was updated.
+# Anyone who may add a download may ask for it, since adding the same file again would do no less.
+RECHECK = frozenset({"probe", "stream", "duration", "head", "tail", "timeout"})
+# Of those, the ones given only after a video picture was found in the file. The owner may add such a
+# file all the same ("anyway"); no other check is waived.
+ANYWAY = frozenset({"duration", "head", "tail"})
+# How a second look is stored in `review_action`: a decision with nothing in it, which an earlier release
+# reads as a plain scan.
+AGAIN = "{}"
+
+
 def _fix(data):
     if data == {"confirm": True} and data["confirm"] is True:
         return data
-    if set(data) not in ({"title"}, {"title", "year"}, {"title", "season", "episode"}):
+    if "anyway" in data and (not isinstance(data["anyway"], str) or data["anyway"] not in ANYWAY):
+        raise ValueError
+    if set(data) - {"anyway"} not in ({"title"}, {"title", "year"}, {"title", "season", "episode"}):
         raise ValueError
     title = data["title"]
     if (not isinstance(title, str) or not re.fullmatch(r"[\w '(),&+.-]{1,120}", title)
@@ -179,6 +192,10 @@ class Organiser:
             if data:
                 raise ValueError
             payload = "release"
+        elif action == "recheck":
+            if data:
+                raise ValueError
+            payload = AGAIN
         else:
             payload = json.dumps(_fix(data), sort_keys=True)
         with self.queue._write() as db:
@@ -189,6 +206,10 @@ class Organiser:
             if (job["state"] != ("quarantine" if action == "release" else "review")
                     or job["review_action"] not in (None, payload) or not job["review_snapshot"]):
                 raise Conflict("Not awaiting this action")
+            if action == "recheck" and job["review_reason"] not in RECHECK:
+                raise Conflict("Another look changes nothing")
+            if action == "fix" and data.get("anyway", job["review_reason"]) != job["review_reason"]:
+                raise Conflict("Held for another reason")  # not the one the owner saw
             if action == "fix" and job["review_reason"] == "no-video":
                 raise ValueError  # A title cannot establish a file's type.
             if action == "fix" and "title" in data:
@@ -227,7 +248,7 @@ class Organiser:
                 return "review", "size", []
         elif sum(e.size for e in inv.entries) != job["expected_size"]:
             return "review", "size", []
-        files = []
+        files, failed = [], None
         for e in inv.entries:
             with _open(parent, jid + "/" + e.path) as (folder, name, identity):
                 if identity[:3] != (e.device, e.inode, e.size) or not e.size:
@@ -241,8 +262,10 @@ class Organiser:
                         result = validate(fd, e, expected_size=job["expected_size"] if job["transfer_name"]
                                           else e.size, category=job["category_hint"] or "video",
                                           largest_size=max(v.size for v in videos))
-                        if result.reason:
-                            return "review", result.reason, []
+                        if result.reason and result.reason != fix.get("anyway"):
+                            if not result.sha256:
+                                return "review", result.reason, []
+                            failed = failed or result.reason
                         digest = result.sha256
                     else:
                         with os.fdopen(os.dup(fd), "rb") as stream:
@@ -251,8 +274,8 @@ class Organiser:
                 finally:
                     os.close(fd)
         plan = _targets(inv.entries, fix)
-        reason = plan.reason
-        if not fix.get("title") and any(PurePosixPath(v.path).stem == "media" for v in videos):
+        reason = failed or plan.reason
+        if not reason and not fix.get("title") and any(PurePosixPath(v.path).stem == "media" for v in videos):
             reason = "title"
         return "review", reason or "confirmation-required", [
             File(e.path, plan.paths.get(e.path, ""), e.role, e.size, sample, digest, e.device, e.inode)
@@ -262,7 +285,8 @@ class Organiser:
         jid, action = job["id"], job["review_action"]
         area = self._area(jid)
         fix = json.loads(action) if action and action != "release" else {}
-        automatic = (self.auto and job["state"] == "verifying" and not action
+        first = job["state"] == "verifying" and not action
+        automatic = (self.auto and (first or (job["state"] == "review" and action == AGAIN))
                      and job["transfer_name"] and job["category_hint"] != "series"
                      and PurePosixPath(job["transfer_name"]).stem == "media")
         if automatic:

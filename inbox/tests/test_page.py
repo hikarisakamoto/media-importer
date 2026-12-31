@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from media_inbox import db, health, inventory, server
+from media_inbox import auth, db, health, inventory, organise, server
 from media_inbox.organise import Organiser
 
 PACKAGE = Path(db.__file__).resolve().parent
@@ -271,6 +271,19 @@ class PageTables(unittest.TestCase):
                     with self.assertRaises(db.Conflict):  # Inspect: POST /jobs/<id>/inspect answers 409
                         organiser.held(job)
                     queue.request_control(job, "cancel")
+
+    def test_check_again_and_add_anyway_are_offered_where_the_server_accepts_them(self):
+        self.assertEqual(set(table("RECHECK")), organise.RECHECK)
+        self.assertEqual(set(table("ANYWAY")), organise.ANYWAY)
+        self.assertLessEqual(organise.ANYWAY, organise.RECHECK)
+        self.assertFalse(organise.RECHECK & set(table("SET_ASIDE")))
+        self.assertTrue(server.REVIEW.fullmatch("/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/recheck"))
+        self.assertIn("recheck", auth.DEVICE_ACTIONS)            # the page offers it to every device
+        self.assertNotIn("fix", auth.DEVICE_ACTIONS)             # and this to the owner alone
+        for reason in organise.ANYWAY:
+            organise._fix({"title": "Example Film", "anyway": reason})
+        label, advice = table("CHECKING")
+        self.assertTrue(len(label) <= 30 and advice.endswith(".") and "owner" not in advice)
 
     def test_forget_is_offered_where_the_server_accepts_it_and_not_twice(self):
         # inbox.js offers Forget to the owner when the job's state is in FORGET and the server does not

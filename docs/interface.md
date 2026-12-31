@@ -38,7 +38,8 @@ There is one **owner** and any number of **devices**.
   it to get a session cookie. A token is 43 URL-safe characters.
 - With a session cookie, every request that changes something must carry `Origin: https://media.example.test`
   (exactly `PUBLIC_ORIGIN`). Requests with a bearer token need no `Origin`.
-- Devices may: submit, list, see details, pause, resume, retry, cancel, read the status. The owner may do
+- Devices may: submit, list, see details, pause, resume, retry, cancel, ask for a second look at a held
+  video (`recheck`), read the status. The owner may do
   all of that, and also fix and release reviewed jobs, change limits, hold imports, manage devices, use the
   removal routes (forgetting an imported job among them) and the provider routes.
 - Sessions last 30 days from sign-in. A `401` reply to a request that sent a cookie also clears the cookie.
@@ -301,7 +302,7 @@ A job is shown with these fields: `id`, `state`, `created_at`, `updated_at`, `ca
 (`POST /api/v1/jobs/<id>/forget`) or all its files were removed (see
 [Removing placed files](#removing-placed-files)), otherwise
 `false`. `decided` is `true` while a job in `review` or `quarantine` has a recorded decision that the
-organiser has not carried out yet: the owner's `fix` or `release`, or the inbox's own where
+organiser has not carried out yet: the owner's `fix` or `release`, a `recheck`, or the inbox's own where
 `IMPORT_AUTO_ACCEPT` is on. Nobody has to act on such a job, whatever its `review_reason` says; the files
 are read in full again first, which takes minutes for a large one. The states are listed in [architecture.md](architecture.md#the-queue).
 
@@ -417,7 +418,7 @@ curl -s https://media.example.test/api/v1/status -H "Authorization: Bearer $TOKE
 
 ## Review
 
-All four routes are for the owner. `<id>` is a job in `review` or `quarantine`.
+All routes but `recheck` are for the owner. `<id>` is a job in `review` or `quarantine`.
 
 ### `POST /api/v1/jobs/<id>/inspect`
 
@@ -445,13 +446,28 @@ Confirms the proposed names with `{"confirm":true}`, or names the item: `{"title
 `{"title":"…","year":2001}` or `{"title":"…","season":1,"episode":2}`. A title is 1 to 120 characters of
 letters, digits, spaces and `_'(),&+.-`, without `..`. A job in the `series` category needs season and
 episode; a `movie` must not have them. Reply `202 {"id":"…","state":"review"}`; the organiser carries it
-out on its next pass. A job already `organising` or `waiting-library` answers `202` with that state, an
+out on its next pass. With a title, `"anyway":"<review_reason>"` adds a video that the video check holds as
+`duration`, `head` or `tail`; it must be the reason the job is held for (`409` otherwise), and it waives that
+reason alone: the size, the file types and the unchanged content are checked as ever. A job already `organising` or `waiting-library` answers `202` with that state, an
 `imported` one `200`.
 
 ```sh
 curl -s -b cookies.txt https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/fix \
   -H 'Content-Type: application/json' -H 'Origin: https://media.example.test' \
   -d '{"title":"Example Film","year":2001}'
+```
+
+### `POST /api/v1/jobs/<id>/recheck`
+
+Owner or device. No body, or `{}`. For a job in `review` whose `review_reason` is `probe`, `stream`,
+`duration`, `head`, `tail` or `timeout`, `409` for any other: the organiser checks the files again on its next
+pass, as it did when the download finished. A file that passes goes on as a new download would: into the
+library where `IMPORT_AUTO_ACCEPT` accepts it, else it waits for the owner's title. Reply
+`202 {"id":"…","state":"review"}`.
+
+```sh
+curl -s -X POST https://media.example.test/api/v1/jobs/01JABCDEFGHJKMNPQRSTVWXYZ0/recheck \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
 ### `POST /api/v1/jobs/<id>/release`
