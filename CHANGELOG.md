@@ -2,6 +2,32 @@
 
 All notable changes to this project are listed here.
 
+## 0.4.0 (2026-12-31)
+
+### Fixed
+
+- A whole film is no longer held as damaged (`tail`) because its sound or subtitles run on for more than three
+  seconds after the last picture. The end of the video is now measured against the video track's own length
+  where the file states one, not against the longest track. A file that is cut short is held as before.
+- A title no longer has to be given twice for a video that the video check had held: the snapshot of such a
+  review now covers its files.
+
+### Added
+
+- **Check again** on a video the video check holds, for the owner and for every device:
+  `POST /api/v1/jobs/<id>/recheck`. A file that passes goes on as a new download would. Files held by an earlier
+  release can be checked again after the upgrade.
+- **Add anyway** for the owner, when the length, the start or the end of a video is in doubt: `fix` takes
+  `"anyway":"<review_reason>"` beside the title. It waives that one reason and no other check.
+- Every held job says what the person looking at it can do, and has the button for it. On a device, where the
+  page only said that the owner must act, it now offers **Sign in as owner**. The title form starts with the
+  name the inbox would use.
+
+### Upgrading
+
+- No schema change and no new setting. The engine and the client are unchanged. An earlier release treats a
+  pending second look as a plain scan, so the image can be rolled back.
+
 ## 0.3.1 (2026-12-29)
 
 ### Fixed

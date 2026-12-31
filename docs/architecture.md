@@ -155,9 +155,13 @@ leaves `paused`.
 5. **Inventory and validate.** The organiser walks the job folder by descriptor without following links.
    Executables, links, special files and spoofed names send the job to `quarantine`; archives, unknown
    files, no video and similar send it to `review`. Each video is hashed and checked with `ffprobe`, reading
-   only from an open file descriptor. Names are proposed with the `guessit` parser for the owner to confirm.
+   only from an open file descriptor. The last picture must come within three seconds of the end of the video
+   track, by the track's own length where the file states one of at least nine tenths of the whole: sound and
+   subtitles often run on after it. Names are proposed with the `guessit` parser for the owner to confirm.
 6. **Review.** The job waits in `review` with a snapshot of the files' identities and digests. The owner
-   confirms the proposed names or gives a title (and year, or season and episode). With
+   confirms the proposed names or gives a title (and year, or season and episode). A video held by the video
+   check can be checked again by anyone who may add downloads, and the owner may add one whose length, start
+   or end is in doubt all the same. With
    `IMPORT_AUTO_ACCEPT=true`, one validated video that is not a series is accepted without the form. Its
    title is the provider's file label, brought into the title alphabet (other brackets become
    parentheses, a colon ` -`, other symbols and control characters spaces) and cut to 120 characters at

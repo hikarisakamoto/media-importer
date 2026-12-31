@@ -9,7 +9,7 @@ import selectors
 import stat
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .inventory import Entry
 
@@ -24,6 +24,7 @@ FORMATS = {
 
 @dataclass(frozen=True, slots=True)
 class Validation:
+    """`sha256` is set with no reason, and with a reason the probes gave after the whole file was read."""
     reason: str | None
     sha256: str | None = None
     duration: float | None = None
@@ -76,13 +77,38 @@ def _packets(fd, deadline, index, start):
     return max(float(p["pts_time"]) for p in packets if "pts_time" in p)
 
 
-def _check(fd, entry, category, timeout, digest):
+def _seconds(text):
+    """A length ffprobe prints as seconds, or a Matroska tag as HH:MM:SS.fraction. None when it is neither."""
+    try:
+        *larger, seconds = str(text).split(":")
+        if len(larger) not in (0, 2):
+            return None
+        hours, minutes = map(int, larger) if larger else (0, 0)
+        return hours * 3600 + minutes * 60 + float(seconds)
+    except ValueError:
+        return None
+
+
+def _picture(video, duration):
+    """How long the picture lasts. The container's duration is that of its longest track, and sound or
+    subtitles often run on for some seconds after the last picture. The video track's own length counts
+    when the file states one: the stream's, or the tag Matroska writers leave. The file is not trusted
+    with more than that: a length over the container's, or under nine tenths of it, is not used."""
+    tags = video.get("tags", {})
+    for text in (video.get("duration"), tags.get("DURATION"), tags.get("DURATION-eng")):
+        length = _seconds(text)
+        if length is not None and duration * 0.9 <= length <= duration:
+            return length
+    return duration
+
+
+def _check(fd, entry, category, timeout):
     deadline = time.monotonic() + min(timeout, 60)
     stage = "probe"
     try:
         data = _probe(fd, deadline, "-show_entries",
-                      "format=format_name,duration,start_time:stream=index,codec_type,width,height:"
-                      "stream_disposition=attached_pic")
+                      "format=format_name,duration,start_time:stream=index,codec_type,width,height,duration:"
+                      "stream_disposition=attached_pic:stream_tags=DURATION,DURATION-eng")
         fmt = data["format"]
         if Path(entry.path).suffix.lower() not in FORMATS.get(fmt["format_name"], ()):
             return Validation("container")
@@ -102,10 +128,11 @@ def _check(fd, entry, category, timeout, digest):
         _packets(fd, deadline, video["index"], "")
         stage = "tail"
         # Seek near the end. A seek can silently fall back to an earlier keyframe.
-        last = _packets(fd, deadline, video["index"], f"{max(0, duration - 1):.6f}")
-        if not math.isfinite(last) or last < start + duration - min(3, duration / 2):
+        picture = _picture(video, duration)
+        last = _packets(fd, deadline, video["index"], f"{max(0, picture - 1):.6f}")
+        if not math.isfinite(last) or last < start + picture - min(3, picture / 2):
             return Validation(stage)
-        return Validation(None, digest, duration)
+        return Validation(None, duration=duration)
     except subprocess.TimeoutExpired:
         return Validation("timeout")
     except (ValueError, KeyError, TypeError, OSError, OverflowError):
@@ -146,7 +173,7 @@ def validate(fd: int, entry: Entry, *, expected_size=None, category="video", lar
             offset += len(chunk)
         position = os.lseek(fd, 0, os.SEEK_CUR)
         try:
-            result = _check(fd, entry, category, timeout, digest.hexdigest())
+            result = replace(_check(fd, entry, category, timeout), sha256=digest.hexdigest())
         finally:
             os.lseek(fd, position, os.SEEK_SET)
         if _identity(os.fstat(fd)) != _identity(info):

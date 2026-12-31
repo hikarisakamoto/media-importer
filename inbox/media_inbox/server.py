@@ -25,7 +25,7 @@ MAX_BODY = 64 * 1024
 CATEGORIES = {"movie", "series", "anime", "documentary", "video", "auto"}
 PUBLIC = ("id,state,created_at,updated_at,category_hint,provider,expected_size,bytes_done,attempts,"
           "last_error_code,next_attempt_at,review_reason")
-REVIEW = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})/(fix|release|inspect|discard)")
+REVIEW = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})/(fix|release|recheck|inspect|discard)")
 JOB = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})(?:/(pause|resume|retry|cancel))?")
 FORGET = re.compile(r"/jobs/([0-9A-HJKMNP-TV-Z]{26})/forget")
 DEVICE = re.compile(r"/api/v1/devices/([a-z0-9][a-z0-9_-]{0,62})(/rotate)?")
@@ -274,7 +274,7 @@ class Jobs:
                 if length:
                     raise Denied(400)
                 return 200, self.organiser.held(jid)
-            data = {} if action == "release" and not length else _body(stream, length)
+            data = {} if action in {"release", "recheck"} and not length else _body(stream, length)
             if action == "discard":
                 if set(data) != {"confirm"} or not data["confirm"]:
                     raise Denied(400)

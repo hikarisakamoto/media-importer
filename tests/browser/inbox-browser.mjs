@@ -81,7 +81,7 @@ const lanternDigest = createHash("sha256").update("Lantern S03E04.mkv").digest("
 const singleDigest = createHash("sha256").update("Single S03E04.mkv").digest("hex");
 // Rows the bodiless match lookup returns, set per check: one exact name, or the same name twice.
 let matchFiles = [];
-// The queue the page lists. The first button a device sees is B's pause.
+// The queue the page lists.
 // Titles go to the owner only (the fixture drops them for a device): none, the longest the server sends as
 // one unbroken word, and markup that must show as text.
 const longTitle = "Long".repeat(30);
@@ -135,6 +135,10 @@ async function fixture({requestId, request}) {
         break;
       case "/api/v1/jobs/A/inspect": data = {items:[{name:hostile, role:"video", size:5 * 2**30 + 2**29}]}; break;
       case "/api/v1/jobs/C/inspect": data = {items:[{name:"media.unknown", role:"unknown", size:500, confirm:"discard"}]}; break;
+      case "/api/v1/jobs/T1/inspect":
+      case "/api/v1/jobs/T3/inspect": data = {items:[{name:"media.mkv", role:"video", size:500, confirm:"discard"}]}; break;
+      case "/api/v1/jobs/T1/recheck":
+      case "/api/v1/jobs/T1/fix": responseCode = 202; break;
       case "/api/v1/jobs/B/pause": responseCode = 202; break;
       case "/api/v1/jobs/H1/pause": responseCode = 202; break;
       case `/api/v1/jobs/${path.split("/")[4]}/cancel`: responseCode = 202; break;
@@ -350,6 +354,9 @@ try {
     {id:"Y1", state:"review", provider:"direct", review_reason:"confirmation-required", decided:true},
     {id:"Y2", state:"quarantine", provider:"direct", review_reason:"executable", decided:true},
     {id:"Y3", state:"review", provider:"direct", review_reason:"confirmation-required", decided:false},
+    {id:"T1", state:"review", provider:"direct", review_reason:"tail", title:"North Wind 2012"},
+    {id:"T2", state:"review", provider:"direct", review_reason:"tail", decided:true},
+    {id:"T3", state:"review", provider:"direct", review_reason:"timeout"},
     {id:"H1", state:"paused", provider:"direct", last_error_code:"paused-by-inbox"},
     {id:"G1", state:"imported", provider:"direct", forgotten:true},
     {id:"U1", state:"teleporting", provider:"direct", last_error_code:"cosmic-ray"},
@@ -359,7 +366,7 @@ try {
   const cards = await js(`[...$("jobs").children].map(a => ({head:a.querySelector("h3").textContent,
     small:a.querySelector("small").textContent, text:a.textContent,
     reason:[...a.querySelectorAll("p[title]")].map(p => [p.title, p.textContent])}))`);
-  const labels = await js(`STATES`), decidedLabels = await js(`DECIDED`);
+  const labels = await js(`STATES`), decidedLabels = await js(`DECIDED`), checking = await js(`CHECKING`);
   // A decision is recorded and the inbox is carrying it out: other words, no reason asking for it, no Inspect.
   const decided = job => job.decided === true;
   // A review set aside before its files were checked has no snapshot: no reason, or one the server gives
@@ -368,15 +375,27 @@ try {
     (!job.review_reason || job.review_reason === "dispatch-refused");
   // A download the inbox paused itself resumes by itself: its card says so instead of "Press Resume".
   const inboxPaused = job => job.state === "paused" && job.last_error_code === "paused-by-inbox";
+  // The video check held it: anyone may ask for a second look, and the owner may add some of them anyway.
+  const recheck = job => job.state === "review" && ["tail", "timeout"].includes(job.review_reason);
+  const words = job => recheck(job) ? checking : decidedLabels[job.state];
+  // A job only the owner can move on says which button to press, not that the owner must act.
+  const waits = job => !decided(job) && !setAside(job) && ["review", "quarantine", "pending-selection"].includes(job.state);
+  const steps = {R1:"Press Inspect to see the files, give a title or delete them.",
+    T1:"Press Check again: if the file passes, it moves on by itself. If it is held again, press Add anyway or delete.",
+    T3:"Press Check again: if the file passes, it moves on by itself. If it is held again, press Inspect to delete it."};
   jobList.forEach((job, n) => {
     const shown = cards[n], code = job.review_reason || job.last_error_code;
-    assert.equal(shown.head, `auto · direct · ${(decided(job) ? decidedLabels : labels)[job.state]?.[0] ?? job.state}`, job.id);
+    assert.equal(shown.head, job.title ?? `auto · direct · ${(decided(job) ? words(job) : labels[job.state])?.[0] ?? job.state}`, job.id);
+    if (waits(job)) assert.ok(/Press (Inspect|Check again|Choose file)/.test(shown.text), job.id);
+    if (steps[job.id]) assert.ok(shown.text.includes(steps[job.id]), job.id);
     assert.equal(shown.small, [job.id, job.state, code].filter(Boolean).join(" · "), job.id);
     if (labels[job.state]?.[1] && !setAside(job))
-      assert.equal(shown.text.includes(labels[job.state][1]), !inboxPaused(job) && !decided(job), job.id);
-    if (decided(job)) assert.ok(shown.text.includes(decidedLabels[job.state][1]), job.id);
+      assert.equal(shown.text.includes(labels[job.state][1]), !inboxPaused(job) && !decided(job) && !waits(job), job.id);
+    if (decided(job)) assert.ok(shown.text.includes(words(job)[1]), job.id);
     assert.deepEqual(shown.reason, code && !decided(job) ? [[code, {"retry-exhausted":"Eight attempts failed. Retry later, or check the link.",
       "confirmation-required":"The owner must confirm the suggested names.",
+      tail:"The picture seems to stop before the end. The file may be cut short.",
+      timeout:"Checking the video took too long.",
       sample:"This looks like a short sample, not the full video.", "cosmic-ray":"cosmic-ray",
       "dispatch-refused":"The download could not be started safely.",
       "placement-failed":"Adding to the library kept failing. The owner can fix the title, confirm again or delete it.",
@@ -392,7 +411,8 @@ try {
   jobList.forEach((job, n) => assert.deepEqual(offers[n], [
     ...({downloading:["Pause"], paused:inboxPaused(job) ? ["Pause", "Resume"] : ["Resume"], failed:["Retry"]}[job.state] ?? []),
     ...(cancellable.includes(job.state) || setAside(job) ? ["Cancel"] : []),
-    ...(held(job) && !setAside(job) && !decided(job) ? ["Inspect"] : []),
+    ...(recheck(job) && !decided(job) ? ["Check again"] : []),
+    ...(held(job) && !setAside(job) && !decided(job) ? [job.review_reason === "tail" ? "Add anyway or delete" : "Inspect"] : []),
     ...(job.state === "pending-selection" ? ["Choose file"] : []),
     ...(job.state === "imported" && !job.forgotten ? ["Forget"] : [])], `${job.id} ${job.state}`));
   assert.ok((await cardText("G1")).includes("Forgotten. The same link can be added again."));
@@ -407,6 +427,29 @@ try {
     const sent = requests.slice(before).find(r => r.url.endsWith("/pause"));
     assert.equal(sent?.url, `${origin}/api/v1/jobs/H1/pause`);
     assert.equal(sent.method, "POST");
+  }
+  // Check again sends no body. Add anyway sends the title, prefilled, and the reason the owner saw.
+  {
+    const press = (id, text) => js(`window.confirm = () => true; $("notice").textContent = "";
+      [...$("jobs").children[${jobList.findIndex(job => job.id === id)}].querySelectorAll("button")]
+        .find(b => b.textContent === ${JSON.stringify(text)}).click()`);
+    const before = requests.length;
+    await press("T1", "Check again");
+    await until(`$("notice").textContent === "Request accepted."`);
+    const look = requests.slice(before).find(r => r.url.endsWith("/recheck"));
+    assert.deepEqual([look?.url, look?.method, Boolean(look?.hasPostData)], [`${origin}/api/v1/jobs/T1/recheck`, "POST", false]);
+    await press("T3", "Inspect");
+    await until(`$("modal").open`);
+    assert.equal(await js(`!$("detail").querySelector("form") && $("detail").textContent.includes("press Check again")`), true);
+    await js(`$("close").click()`);
+    await press("T1", "Add anyway or delete");
+    await until(`$("modal").open && $("detail").querySelector("form")`);
+    assert.deepEqual(await audit("add anyway"), []);
+    await js(`$("detail").querySelector("form").requestSubmit()`);
+    await until(`$("notice").textContent === "Request accepted."`);
+    const fix = requests.slice(before).find(r => r.url.endsWith("/fix"));
+    assert.equal(fix?.url, `${origin}/api/v1/jobs/T1/fix`);
+    assert.deepEqual(JSON.parse(fix.postData), {title:"North Wind 2012", anyway:"tail"});
   }
   for (const [state, reason] of [["resolving"], ["link-expired"], ["review"], ["review", "dispatch-refused"]]) {
     const n = jobList.findIndex(job => job.state === state && job.review_reason === reason);
@@ -709,6 +752,9 @@ try {
   // A device reads the same disk figures as the owner.
   await until(`$("space").textContent === ${JSON.stringify(shownSpace)}`);
   assert.equal(await js(`$("owner").hidden && !$("jobs").textContent.includes("Inspect")`), true);
+  // What only the owner can do, a device is offered as a sign-in.
+  assert.deepEqual(await buttons("A"), ["Sign in as owner"]);
+  assert.ok((await cardText("A")).includes("Only the owner can move it on: sign in as owner to do it here."));
   assert.deepEqual(await buttons("E"), []);
   assert.deepEqual((await heads()).map(([head]) => head), ["auto · direct · Needs a check", "auto · direct · Needs a check",
     "auto · direct · Downloading", "auto · torbox · Downloading", "auto · direct · In the library"]);
@@ -725,7 +771,7 @@ try {
   await js(`document.querySelector("[data-tab=queue]").click()`);
   await until(`!$("queue").hidden && $("jobs").children.length === ${jobList.length}`);
   assert.equal(requests.filter(r => r.url.includes("/cleanup/")).length, ownerCleanup);
-  await js(`document.querySelector("#jobs button").click()`);
+  await js(`[...document.querySelectorAll("#jobs button")].find(b => b.textContent === "Pause").click()`);
   await until(`$("notice").textContent === "Request accepted."`);
   name = undefined;
   await js(`$("refresh").click()`);
