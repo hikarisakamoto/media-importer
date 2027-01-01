@@ -27,7 +27,7 @@ that is missing or invalid, never its value, and then exits with status 1. `INBO
 | `SUBMISSIONS_PER_HOUR` | Most jobs one submitter (the owner account or one device) may submit in an hour. | `60` | never |
 | `ALLOW_HTTP` | `true` also accepts `http://` links; `false` accepts only `https://`. | `false` | never |
 | `ALLOWED_PORTS` | Comma-separated ports a submitted link or a redirect may use. | `80,443,8443` | never |
-| `IMPORT_AUTO_ACCEPT` | `true` imports a validated single-video job without waiting for confirmation. | `false` | never |
+| `IMPORT_AUTO_ACCEPT` | `true` imports a validated single-video job without waiting for confirmation, under a short name read from the provider's file label where that is clear ([architecture.md](architecture.md), step 6). | `false` | never |
 | `DEVICE_APPROVAL` | Whether a device may be allowed without a token (below). `off`: no. `cookie`: yes, known afterwards by a cookie. `header`: yes, known by the reverse proxy's `X-Device-Id` header first and by a cookie second. | `off` | never |
 | `ARIA2_RPC_HOST` | Host name or address of the download engine's JSON-RPC endpoint (letters, digits, `.` and `-`). | `engine-rpc` | never |
 | `ARIA2_RPC_PORT` | Port of that endpoint, 1 to 65535. | `6800` | never |

@@ -22,6 +22,9 @@ _EXTRA = re.compile(r"(?i)(?:^|[\W_])(?:extras?|trailers?|featurettes?|behind.th
 _EDITION = re.compile(r"(?i)(?:^|[\W_])(?:extended|edition|uncut|unrated|directors?.cut|remastered)(?:[\W_]|$)")
 _EPISODE = re.compile(r"(?i)(?<![a-z0-9])s(\d{1,2})e(\d{1,3})(?:(?:-e?|e)(\d{1,3}))?(?![a-z0-9])")
 _YEAR = re.compile(r"(?<!\d)(?:18|19|20)\d{2}(?!\d)")
+_RIP = re.compile(r"(?i)(?<![a-z0-9])(?:\d{3,4}[pi]|4k|uhd|web|web-?dl|web-?rip|blu-?ray|bd-?rip|dvd-?rip|www)(?![a-z0-9])")
+_PART = re.compile(r"(?i)(?<![a-z0-9])(?:part|pt|cd|dis[ck])[\W_]?\d")
+_INITIALS = re.compile(r"(?<![^\W_])(?:[^\W\d_]\.){2,}[^\W\d_](?![^\W_])")
 _LANG = re.compile(r"(?:\.[a-z]{2,3})?(?:\.forced)?(?:\.sdh)?")
 
 
@@ -57,6 +60,48 @@ def _video(stem):
     if last:
         suffix += f"-E{last:02}"
     return title, f"{title}/Season {season:02}/{title} {suffix}", {(season, e) for e in episodes}
+
+
+def form(label: str) -> dict | None:
+    """The title form that one clearly readable label fills in by itself, or None when it is in doubt.
+
+    Used without anyone looking at the result, so it is stricter than `plan`: the title is the whole text
+    before the only year or the only SxxEyy, never a part of it that the parser picked, and the parser
+    must read the same numbers. A label with anything that the short name would hide (an edition, a part,
+    a second episode, a trailer) is in doubt.
+    """
+    episodes, years = list(_EPISODE.finditer(label)), list(_YEAR.finditer(label))
+    try:
+        parsed = guessit(label, options={"name_only": True})
+    except (GuessitException, ValueError):
+        return None
+    if SAMPLE.search(label) or _EDITION.search(label) or parsed.get("edition"):
+        return None
+    if episodes:
+        mark = episodes[0]
+        season, first, last = mark.groups()
+        numbers = {"season": int(season), "episode": int(first)}
+        if len(episodes) > 1 or last or any(parsed.get(key) != value for key, value in numbers.items()):
+            return None
+        # A year after the show's name tells when it began; the season folder needs the name alone.
+        head = re.sub(r"(?<=[^\W_])[\W_]+(?:18|19|20)\d{2}[\W_]*$", "", label[:mark.start()])
+    elif len(years) == 1:
+        mark = years[0]
+        numbers = {"year": int(mark[0])}
+        tail = label[mark.end():]
+        if (parsed.get("type") != "movie" or parsed.get("year") != numbers["year"]
+                or _EXTRA.search(tail) or _PART.search(tail)):
+            return None
+        head = label[:mark.start()]
+    else:
+        return None
+    if _RIP.search(head):
+        return None
+    head = _INITIALS.sub(lambda match: match[0].replace(".", ""), head)
+    title = re.sub(r"[._ ]+", " ", head).lstrip(" -").rstrip(" -(")
+    if not any(c.isalnum() for c in title) or title.count("(") != title.count(")"):
+        return None
+    return {"title": title, **numbers}
 
 
 def plan(paths: list[str]) -> Plan:

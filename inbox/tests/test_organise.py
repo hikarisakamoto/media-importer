@@ -67,7 +67,7 @@ class ReviewTests(Fixture, unittest.TestCase):
         self.assertEqual(self.q.get(self.jid)["state"], "cancelled")
 
     def complete(self, *extras, unknown=False, name="media.mkv", category=None, label=None, **video):
-        self.jid = self.q.submit("fixture " + name, submitter="owner")
+        self.jid = self.q.submit(f"fixture {name} {label}", submitter="owner")
         self.q.transition(self.jid, "resolving")
         if label is not None:   # as the provider adapter records the catalogue's file label
             with self.q._write() as db:
@@ -169,6 +169,48 @@ class ReviewTests(Fixture, unittest.TestCase):
         title = "Paper Lantern Harbor (2019) (Remux) - Director's Cut"
         self.assertEqual([str(p.relative_to(self.temp)) for p in self.temp.rglob("*.mkv")],
                          [f"{title}/{title}.mkv"])
+
+    def placed(self):
+        return sorted(str(p.relative_to(self.temp)) for p in self.temp.rglob("*.mkv"))
+
+    def test_auto_gives_a_clear_label_its_short_name(self):
+        self.worker.auto = True
+        for label, target in (
+                ("Paper.Lantern.Harbor.S01E07.The.Long.Tide.1080p.WEB-DL.H.264-GRP",
+                 "Paper Lantern Harbor/Season 01/Paper Lantern Harbor S01E07.mkv"),
+                ("North Wind: The Quiet Shore 2012 2160p BDRip HEVC",
+                 "North Wind - The Quiet Shore (2012)/North Wind - The Quiet Shore (2012).mkv")):
+            with self.subTest(label=label):
+                before = self.placed()
+                self.complete(label=label, seconds=4 + len(before))
+                self.restart()  # the decision is stored: the short name survives a restart
+                self.worker.tick()
+                self.worker.tick()
+                self.assertEqual(self.q.get(self.jid)["state"], "imported")
+                self.assertEqual(self.placed(), sorted(before + [target]))
+                self.assertEqual(self.api.handle(self.owner, "GET", "/api/v1/jobs/" + self.jid)[1]["title"],
+                                 target.split("/")[-1][:-4])
+                self.worker.auto = True
+
+    def test_auto_holds_a_second_version_of_the_same_episode(self):
+        self.worker.auto = True
+        self.complete(label="Paper.Lantern.Harbor.S01E07.1080p")
+        self.worker.tick()
+        self.worker.tick()
+        before = self.placed()
+        self.complete(label="Paper.Lantern.Harbor.S01E07.2160p", seconds=8)
+        for _ in range(3):
+            self.worker.tick()
+        job = self.q.get(self.jid)
+        self.assertEqual((job["state"], job["review_reason"]), ("review", "alternate-version"))
+        self.assertEqual(self.shown(), ("review", False))
+        self.assertEqual(self.placed(), before)
+        # The owner can keep both, under a title that tells them apart.
+        self.post("fix", {"title": "Paper Lantern Harbor S01E07 2160p"}, 202)
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual(self.q.get(self.jid)["state"], "imported")
+        self.assertEqual(len(self.placed()), 2)
 
     def test_auto_falls_back_when_nothing_of_the_label_is_left(self):
         self.worker.auto = True
@@ -307,7 +349,7 @@ class ReviewTests(Fixture, unittest.TestCase):
         for _ in range(3):
             self.worker.tick()
         self.assertEqual(self.q.get(self.jid)["state"], "imported")
-        self.assertEqual(self.library(), ["North Wind 2012/North Wind 2012.mkv"])
+        self.assertEqual(self.library(), ["North Wind (2012)/North Wind (2012).mkv"])
         self.post("recheck", {}, 409, self.device)
 
     def test_a_second_look_that_fails_holds_the_file_again(self):
@@ -449,6 +491,29 @@ class Labels(unittest.TestCase):
         for empty in ("", "   ", "....", "()[]{}<>", "!!!", ":::", "\x00\x01", "\u200b", None, 42):
             with self.subTest(empty=empty):
                 self.assertIsNone(_label(empty))
+
+    def test_the_automatic_form_is_always_one_the_form_accepts(self):
+        from media_inbox import inventory, naming
+        from media_inbox.organise import _automatic, _fix, _targets
+        self.assertEqual(_automatic("[GRP] Paper Lantern S02E03 [1080p]", None),
+                         {"title": "Paper Lantern", "season": 2, "episode": 3})
+        # An episode submitted as a movie contradicts itself: it keeps its label.
+        self.assertEqual(_automatic("Paper.Lantern.S02E03", "movie"), {"title": "Paper.Lantern.S02E03"})
+        self.assertEqual(_automatic("North.Wind.2012", "movie"), {"title": "North Wind", "year": 2012})
+        marks = ("", " S01E02", " 2012", ".S99E999.", " (2012) ", " S00E00", " S01E02-E03")
+        for text in self.HOSTILE + ["x" * 110, "名" * 50]:
+            for mark in marks:
+                with self.subTest(text=text[:40], mark=mark):
+                    fix = _automatic(text + mark, None)
+                    if fix is None:
+                        continue
+                    self.assertEqual(_fix(fix), fix)
+                    entry = inventory.Entry(("media.m2ts",), "media.m2ts", "video", None, 1, 1, 1)
+                    plan = _targets([entry], fix)
+                    self.assertIsNone(plan.reason)
+                    for part in plan.paths["media.m2ts"].split("/"):
+                        self.assertEqual(part, inventory.sanitise(part))
+                        self.assertLessEqual(len(part.encode()), naming.NAME_BYTES)
 
     def test_every_title_passes_the_path_rules(self):
         from media_inbox import inventory, naming, placement

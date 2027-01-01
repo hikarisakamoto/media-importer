@@ -105,6 +105,24 @@ def _label(text):
         return None
 
 
+_GROUP = re.compile(r"\s*\[[^\[\]]*\]")  # a release group in front of the title
+
+
+def _automatic(text, category):
+    """The title form the inbox fills in for a provider's file label: the short name where the label
+    reads clearly, else the label itself; None when nothing usable is left of it."""
+    label = _label(text)
+    if label is None:
+        return None
+    short = naming.form(_label(_GROUP.sub("", text, count=1) if _GROUP.match(text) else text) or "")
+    if short and not (category == "movie" and "season" in short):
+        try:
+            return _fix(short)
+        except ValueError:
+            pass  # a number or a title the form does not take
+    return {"title": label}
+
+
 def _targets(entries, fix):
     if "title" not in fix:
         return naming.plan([e.path for e in entries])
@@ -290,9 +308,9 @@ class Organiser:
                      and job["transfer_name"] and job["category_hint"] != "series"
                      and PurePosixPath(job["transfer_name"]).stem == "media")
         if automatic:
-            # Use a literal label, not a metadata guess. Signed paths are private.
-            label = _label(job["title_hint"]) if job["provider"] == "torbox" else None
-            fix = {"title": label or "Watch Later " + jid[-8:]}
+            # Only the provider's label is read, never the link: signed paths are private.
+            fix = ((_automatic(job["title_hint"], job["category_hint"]) if job["provider"] == "torbox" else None)
+                   or {"title": "Watch Later " + jid[-8:]})
         target, reason, files = self._scan(job, area, fix)
         snapshot = hashlib.sha256(json.dumps(sorted(
             (f.source, f.device, f.inode, f.digest) for f in files)).encode()).hexdigest()
