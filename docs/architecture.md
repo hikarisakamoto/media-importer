@@ -162,11 +162,14 @@ leaves `paused`.
    confirms the proposed names or gives a title (and year, or season and episode). A video held by the video
    check can be checked again by anyone who may add downloads, and the owner may add one whose length, start
    or end is in doubt all the same. With
-   `IMPORT_AUTO_ACCEPT=true`, one validated video that is not a series is accepted without the form. Its
-   title is the provider's file label, brought into the title alphabet (other brackets become
-   parentheses, a colon ` -`, other symbols and control characters spaces) and cut to 120 characters at
-   a word boundary; when nothing usable is left, and for direct links, it is `Watch Later` and the last
-   eight characters of the job's id.
+   `IMPORT_AUTO_ACCEPT=true`, one validated video that was not submitted as a series is accepted without the
+   form. Its name comes from the provider's file label, brought into the title alphabet (other brackets
+   become parentheses, a colon ` -`, other symbols and control characters spaces) and cut to 120 characters
+   at a word boundary. A label that reads clearly gives the short name: `Show/Season 01/Show S01E02`, or
+   `Title (Year)/Title (Year)`. The title is then all the text before the only `SxxEyy` or the only year, and
+   `guessit` must read the same numbers. A label in doubt (two years, no year, several episodes, an edition,
+   a part, a trailer, an episode submitted as a movie) stays the title as it is. When nothing usable is left,
+   and for direct links, the title is `Watch Later` and the last eight characters of the job's id.
 7. **Place.** The confirmed plan is written to the `files` table first. Each file is then published under
    `/data/library/temporary/` by an exclusive hard link, or by a verified copy when the library is on
    another file system. An existing file is never replaced. The job ends `imported`. Before the plan is

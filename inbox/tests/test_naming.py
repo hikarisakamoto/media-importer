@@ -264,5 +264,40 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(os.listdir(directory), [])
 
 
+@unittest.skipIf(naming is None, "guessit is not installed (it is in requirements.txt and the inbox test image)")
+class AutomaticForm(unittest.TestCase):
+    """`naming.form`: the short name given without anyone looking, or None when the label is in doubt."""
+
+    def test_clear_labels(self):
+        for label, title, *numbers in (
+                ("Paper.Lantern.S01E02.The.Long.Tide.2160p.WEB-DL.H.265-GRP", "Paper Lantern", 1, 2),
+                ("Paper Lantern - S01E02 - The Interview", "Paper Lantern", 1, 2),
+                ("Paper_Lantern_S10E123", "Paper Lantern", 10, 123),
+                ("Paper.Lantern.2014.S01E02.1080p", "Paper Lantern", 1, 2),
+                ("Paper Lantern (2014) S01E02", "Paper Lantern", 1, 2),
+                ("Paper.Lantern.US.S01E02", "Paper Lantern US", 1, 2),
+                ("1923.S01E02.1080p", "1923", 1, 2),
+                ("P.L.H.Q.S01E02", "PLHQ", 1, 2),
+                ("North.Wind.2012.1080p.BluRay.x264-GRP", "North Wind", 2012),
+                ("North Wind (2012) (2160p)", "North Wind", 2012),
+                ("North Wind - The Quiet Shore 2012", "North Wind - The Quiet Shore", 2012),
+                ("North.Wind.Part.Two.2012", "North Wind Part Two", 2012),
+                ("Spider-Moth.Goes.Home.2012", "Spider-Moth Goes Home", 2012),
+                ("Interview.with.the.Lantern.1994", "Interview with the Lantern", 1994)):
+            with self.subTest(label=label):
+                keys = ("year",) if len(numbers) == 1 else ("season", "episode")
+                self.assertEqual(naming.form(label), {"title": title, **dict(zip(keys, numbers))})
+
+    def test_labels_in_doubt(self):
+        for label in ("", "North Wind", "North.Wind.1080p.WEB-DL", "2012", "S01E02.1080p", "North.Wind.2049.2017",
+                      "North.Wind.EXTENDED.2012", "North Wind 2012 Director's Cut", "North.Wind.2012.Part.1",
+                      "North.Wind.2012.Trailer", "North.Wind.2012.sample", "Paper.Lantern.S01E02.sample",
+                      "Paper.Lantern.S01E02E03", "Paper.Lantern.S01E02-E03", "Paper.Lantern.S01E02.S01E03",
+                      "Paper.Lantern.1x05", "Paper Lantern - 05", "www.example.org - North.Wind.2012",
+                      "North.Wind.1080p.2012", "(GRP North Wind 2012"):
+            with self.subTest(label=label):
+                self.assertIsNone(naming.form(label))
+
+
 if __name__ == "__main__":
     unittest.main()

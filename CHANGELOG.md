@@ -2,6 +2,22 @@
 
 All notable changes to this project are listed here.
 
+## 0.5.0 (2027-01-01)
+
+### Changed
+
+- With `IMPORT_AUTO_ACCEPT=true`, a provider file whose label reads clearly is placed under a short name:
+  `Show/Season 01/Show S01E02` for an episode, `Title (Year)/Title (Year)` for a film, instead of the whole
+  release name. A label in doubt (two years, no year, several episodes, an edition, a part, a trailer) keeps
+  the long name, as before. Files already in the library keep their names.
+- A second version of the same film or episode therefore meets an occupied name more often. It waits in review
+  as `alternate-version`, where the owner can give it another title or delete it; nothing is replaced.
+
+### Upgrading
+
+- No schema change and no new setting. An earlier release reads the stored decisions, so the image can be
+  rolled back.
+
 ## 0.4.0 (2026-12-31)
 
 ### Fixed
